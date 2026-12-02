@@ -1,0 +1,198 @@
+import "dotenv/config";
+
+export class ConfigValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigValidationError";
+  }
+}
+
+export interface SystemConfig {
+  name: string;
+  version: string;
+  mode: string;
+  log_level: string;
+  timezone: string;
+  auto_approval_limit: number;
+  require_human_approval_above: number;
+  max_daily_budget: number;
+  max_concurrent_agents: number;
+  task_timeout_seconds: number;
+  retry_attempts: number;
+  emergency_kill_switch: boolean;
+}
+
+export interface RevenueTargets {
+  daily: number;
+  weekly: number;
+  monthly: number;
+  yearly: number;
+}
+
+export interface AppConfig {
+  system: SystemConfig;
+  revenue_targets: RevenueTargets;
+  director: Record<string, unknown>;
+  researcher: Record<string, unknown>;
+  creator: Record<string, unknown>;
+  marketer: Record<string, unknown>;
+  sales: Record<string, unknown>;
+  analyst: Record<string, unknown>;
+  quality: Record<string, unknown>;
+  compliance: Record<string, unknown>;
+  finance: Record<string, unknown>;
+  dashboard: Record<string, unknown>;
+  database: Record<string, unknown>;
+  scheduler: Record<string, unknown>;
+  security: Record<string, unknown>;
+}
+
+export interface EnvConfig {
+  OPENAI_API_KEY?: string;
+  OPENAI_BASE_URL?: string;
+  OPENROUTER_MODEL: string;
+  LOG_LEVEL: string;
+  AUTO_APPROVAL_LIMIT: number;
+  MAX_DAILY_SPEND: number;
+  REVENUE_TARGET: number;
+}
+
+const DEFAULT_CONFIG: AppConfig = {
+  system: {
+    name: "MAMS - Matrix Agentic Money System",
+    version: "1.0.0",
+    mode: "autonomous",
+    log_level: process.env.LOG_LEVEL || "INFO",
+    timezone: "America/New_York",
+    auto_approval_limit: Number(process.env.AUTO_APPROVAL_LIMIT || 100),
+    require_human_approval_above: 1000,
+    max_daily_budget: Number(process.env.MAX_DAILY_SPEND || 500),
+    max_concurrent_agents: 10,
+    task_timeout_seconds: 300,
+    retry_attempts: 3,
+    emergency_kill_switch: false,
+  },
+  revenue_targets: {
+    daily: 333,
+    weekly: 2333,
+    monthly: Number(process.env.REVENUE_TARGET || 10000),
+    yearly: 120000,
+  },
+  director: {
+    name: "Director Agent",
+    role: "Chief Executive Orchestrator",
+    decision_thresholds: {
+      immediate_action: 50,
+      investigate_deeper: 30,
+      escalate_to_human: 1000,
+    },
+    scan_interval_minutes: 5,
+    priority_weights: {
+      revenue_impact: 0.4,
+      speed: 0.3,
+      risk: 0.3,
+    },
+  },
+  researcher: {
+    name: "Researcher Agent",
+    role: "Market Intelligence Specialist",
+    search_interval_minutes: 15,
+    trending_threshold: 1000,
+    competition_analysis_depth: 5,
+  },
+  creator: {
+    name: "Creator Agent",
+    role: "Content Production Specialist",
+  },
+  marketer: {
+    name: "Marketer Agent",
+    role: "Growth & Distribution Specialist",
+  },
+  sales: {
+    name: "Sales Agent",
+    role: "Revenue Generation Specialist",
+  },
+  analyst: {
+    name: "Analyst Agent",
+    role: "Business Intelligence Specialist",
+  },
+  quality: {
+    name: "Quality Agent",
+    role: "Quality Assurance Specialist",
+  },
+  compliance: {
+    name: "Compliance Agent",
+    role: "Legal & Ethics Specialist",
+  },
+  finance: {
+    name: "Finance Agent",
+    role: "Financial Operations Specialist",
+  },
+  dashboard: {
+    port: 3000,
+    refresh_seconds: 5,
+  },
+  database: {
+    type: "memory",
+    path: "in-memory",
+  },
+  scheduler: {
+    timezone: "America/New_York",
+  },
+  security: {
+    api_key_rotation_days: 90,
+    require_2fa: true,
+    audit_log_enabled: true,
+    max_login_attempts: 3,
+    session_timeout_minutes: 30,
+  },
+};
+
+let _config: AppConfig | null = null;
+let _envConfig: EnvConfig | null = null;
+
+export function getConfig(): AppConfig {
+  if (!_config) {
+    _config = structuredClone(DEFAULT_CONFIG);
+  }
+  return _config;
+}
+
+export function getEnvConfig(): EnvConfig {
+  if (!_envConfig) {
+    _envConfig = {
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
+      OPENROUTER_MODEL: process.env.OPENROUTER_MODEL || "openai/gpt-4o-mini",
+      LOG_LEVEL: process.env.LOG_LEVEL || "INFO",
+      AUTO_APPROVAL_LIMIT: Number(process.env.AUTO_APPROVAL_LIMIT || 100),
+      MAX_DAILY_SPEND: Number(process.env.MAX_DAILY_SPEND || 500),
+      REVENUE_TARGET: Number(process.env.REVENUE_TARGET || 10000),
+    };
+  }
+  return _envConfig;
+}
+
+export function validateRuntime(requireOpenRouter = false): { config: AppConfig; env: EnvConfig } {
+  const config = getConfig();
+  const env = getEnvConfig();
+  if (requireOpenRouter) {
+    const missing: string[] = [];
+    if (!env.OPENAI_API_KEY) missing.push("OPENAI_API_KEY");
+    if (!env.OPENAI_BASE_URL) missing.push("OPENAI_BASE_URL");
+    if (missing.length > 0) {
+      throw new ConfigValidationError(
+        `Missing required OpenRouter environment variables: ${missing.join(", ")}`
+      );
+    }
+  }
+  return { config, env };
+}
+
+export function getApiKey(provider: string): string | undefined {
+  return process.env[`${provider.toUpperCase()}_API_KEY`];
+}
+
+export function getRevenueTarget(period: keyof RevenueTargets = "monthly"): number {
+  return getConfig().revenue_targets[period] ?? 10000;
+}

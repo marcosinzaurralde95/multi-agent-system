@@ -1,0 +1,498 @@
+import crypto from "node:crypto";
+import { AgentCapability, BaseAgent } from "./baseAgent.js";
+import { getConfig } from "./config.js";
+import { MessagePriority } from "./messageBus.js";
+
+function stableScore(seed: string, low = 1, high = 10): number {
+  const digest = crypto.createHash("sha256").update(seed, "utf8").digest("hex");
+  const value = parseInt(digest.slice(0, 8), 16);
+  return low + (value % (high - low + 1));
+}
+
+export class RevenueGoal {
+  public target: number;
+  public current: number;
+  public period: string;
+  public progress = 0;
+  public on_track = false;
+
+  constructor(target: number, current: number, period: string) {
+    this.target = target;
+    this.current = current;
+    this.period = period;
+    this.update(current);
+  }
+
+  update(current: number): void {
+    this.current = Math.max(0, current);
+    this.progress = this.target > 0 ? (this.current / this.target) * 100 : 0;
+    this.on_track = this.progress >= 50;
+  }
+}
+
+export interface Decision {
+  id: string;
+  decision_type: string;
+  description: string;
+  agents_involved: string[];
+  estimated_impact: number;
+  estimated_cost: number;
+  status: string;
+  created_at: Date;
+  decided_at?: Date;
+  result?: Record<string, unknown>;
+}
+
+export class DirectorAgent extends BaseAgent {
+  public currentStrategy: Record<string, unknown> = {};
+  public activeCampaigns: string[] = [];
+  public pendingDecisions: Decision[] = [];
+  public completedDecisions: Decision[] = [];
+  public revenueGoals: Record<"daily" | "weekly" | "monthly", RevenueGoal>;
+
+  public dailySpend = 0;
+  private lastBudgetReset = new Date().toISOString().slice(0, 10);
+  public maxDailyBudget: number;
+  public killSwitch: boolean;
+
+  public autoApprovalLimit: number;
+  public humanApprovalLimit: number;
+
+  public onApprovalRequired?: (decision: Record<string, unknown>) => string | void;
+  public onAlert?: (message: string, severity: string) => void;
+
+  constructor(config: Record<string, unknown> = {}) {
+    super({
+      agentId: "director",
+      agentType: "director",
+      name: "Director Agent (CEO)",
+      description: "Chief Executive Orchestrator",
+      capabilities: [AgentCapability.ANALYZE_DATA, AgentCapability.COMMUNICATION],
+      config,
+    });
+
+    const cfg = getConfig();
+    this.revenueGoals = {
+      daily: new RevenueGoal(cfg.revenue_targets.daily, 0, "daily"),
+      weekly: new RevenueGoal(cfg.revenue_targets.weekly, 0, "weekly"),
+      monthly: new RevenueGoal(cfg.revenue_targets.monthly, 0, "monthly"),
+    };
+
+    this.maxDailyBudget = cfg.system.max_daily_budget;
+    this.killSwitch = cfg.system.emergency_kill_switch;
+    this.autoApprovalLimit = Number(config.auto_approval_limit ?? 100);
+    this.humanApprovalLimit = Number(config.human_approval_limit ?? 1000);
+  }
+
+  async executeTask(
+    taskType: string,
+    description: string,
+    inputData: Record<string, unknown>
+  ): Promise<Record<string, unknown>> {
+    let ruleResult: Record<string, unknown>;
+    switch (taskType) {
+      case "strategic_planning":
+        ruleResult = this.strategicPlanning(inputData);
+        break;
+      case "resource_allocation":
+        ruleResult = this.resourceAllocation(inputData);
+        break;
+      case "opportunity_evaluation":
+        ruleResult = this.evaluateOpportunity(inputData);
+        break;
+      case "campaign_orchestration":
+        ruleResult = this.orchestrateCampaign(inputData);
+        break;
+      case "performance_review":
+        ruleResult = this.performanceReview(inputData);
+        break;
+      case "risk_assessment":
+        ruleResult = this.riskAssessment();
+        break;
+      case "agent_coordination":
+        ruleResult = this.coordinateAgents(inputData);
+        break;
+      case "revenue_optimization":
+        ruleResult = this.optimizeRevenue();
+        break;
+      default:
+        ruleResult = { status: "completed", message: "Director task completed" };
+        break;
+    }
+    return this.enrichWithLlm(taskType, description, inputData, ruleResult);
+  }
+
+  private strategicPlanning(inputData: Record<string, unknown>): Record<string, unknown> {
+    const horizon = String(inputData.horizon || "90_days");
+    const focusAreas = [
+      {
+        area: "content_scale",
+        action: "Increase content production and distribution cadence",
+        agent: "creator",
+        kpi: "articles_per_week",
+        target: 14,
+      },
+      {
+        area: "funnel_conversion",
+        action: "Optimize lead funnel and checkout flow",
+        agent: "sales",
+        kpi: "conversion_rate",
+        target: 3.0,
+      },
+      {
+        area: "channel_efficiency",
+        action: "Prioritize channels with highest ROI",
+        agent: "marketer",
+        kpi: "roas",
+        target: 2.5,
+      },
+    ];
+
+    const strategy = {
+      id: `strategy_${Math.floor(Date.now() / 1000)}`,
+      horizon,
+      focus_areas: focusAreas,
+      created_at: new Date().toISOString(),
+    };
+    this.currentStrategy = strategy;
+    this.memory.storeShared("current_strategy", strategy, 0.9);
+    this.assignStrategyTasks(strategy);
+    return {
+      strategy_id: strategy.id,
+      focus_areas: focusAreas,
+      tasks_created: focusAreas.length,
+    };
+  }
+
+  private resourceAllocation(inputData: Record<string, unknown>): Record<string, unknown> {
+    const totalBudget = Number(inputData.budget ?? 500);
+    const priorities = Array.isArray(inputData.priorities) && inputData.priorities.length > 0
+      ? (inputData.priorities as Array<Record<string, unknown>>)
+      : [{ agent: "marketer" }, { agent: "creator" }, { agent: "sales" }];
+
+    const weighted: Array<Record<string, unknown>> = [];
+    let remaining = totalBudget;
+    priorities.forEach((priority, index) => {
+      const weight = index === 0 ? 0.45 : 0.275;
+      const amount = Math.round(totalBudget * weight * 100) / 100;
+      remaining -= amount;
+      weighted.push({
+        agent: priority.agent || "unknown",
+        amount,
+        tasks: priority.tasks || [],
+      });
+    });
+
+    return {
+      allocation: {
+        distribution: weighted,
+        reserve: Math.round(Math.max(remaining, 0) * 100) / 100,
+      },
+      total_budget: totalBudget,
+    };
+  }
+
+  private evaluateOpportunity(inputData: Record<string, unknown>): Record<string, unknown> {
+    const opportunity = inputData.opportunity || {};
+    const seed = JSON.stringify(opportunity);
+    const scores = {
+      market_size: stableScore(`${seed}market`),
+      competition: stableScore(`${seed}competition`),
+      timing: stableScore(`${seed}timing`),
+      resources_available: stableScore(`${seed}resources`),
+      monetization_potential: stableScore(`${seed}monetization`),
+    };
+    const values = Object.values(scores);
+    const overallScore =
+      Math.round((values.reduce((a, b) => a + b, 0) / values.length) * 100) / 100;
+    const decisionStatus = overallScore >= 6.5 ? "pursue" : "defer";
+
+    const decision: Decision = {
+      id: `opp_${Math.floor(Date.now() / 1000)}`,
+      decision_type: "opportunity",
+      description: String(opportunity),
+      agents_involved: ["researcher", "creator"],
+      estimated_impact: overallScore * 500,
+      estimated_cost: 0,
+      status: "pending",
+      created_at: new Date(),
+    };
+    this.pendingDecisions.push(decision);
+
+    if (decision.estimated_impact <= this.autoApprovalLimit) {
+      this.autoApprove(decision);
+    }
+
+    return {
+      decision_id: decision.id,
+      scores,
+      overall_score: overallScore,
+      decision: decisionStatus,
+    };
+  }
+
+  private orchestrateCampaign(inputData: Record<string, unknown>): Record<string, unknown> {
+    const campaignName = String(inputData.name || "Campaign");
+    const campaignId = `campaign_${Math.floor(Date.now() / 1000)}`;
+    const plan: Array<[string, string]> = [
+      ["researcher", "scan_trends"],
+      ["creator", "create_blog_post"],
+      ["marketer", "social_distribution"],
+      ["sales", "optimize_conversion"],
+      ["analyst", "performance_report"],
+    ];
+
+    for (const [agentId, taskType] of plan) {
+      this.messageBus.createTask(
+        taskType,
+        `${campaignName}: ${taskType}`,
+        agentId,
+        MessagePriority.HIGH,
+        null,
+        { campaign_id: campaignId, campaign_name: campaignName },
+        { campaign_id: campaignId }
+      );
+    }
+
+    this.activeCampaigns.push(campaignId);
+    return {
+      campaign_id: campaignId,
+      name: campaignName,
+      tasks_dispatched: plan.length,
+    };
+  }
+
+  private performanceReview(inputData: Record<string, unknown>): Record<string, unknown> {
+    const period = String(inputData.period || "weekly");
+    const agentsStatus = this.messageBus.getAgentStatus();
+    const online = Object.values(agentsStatus).filter((a) => a.status === "online").length;
+    return {
+      period,
+      generated_at: new Date().toISOString(),
+      agents_online: online,
+      active_campaigns: this.activeCampaigns.length,
+      revenue: {
+        daily: this.revenueGoals.daily.current,
+        weekly: this.revenueGoals.weekly.current,
+        monthly: this.revenueGoals.monthly.current,
+      },
+    };
+  }
+
+  private riskAssessment(): Record<string, unknown> {
+    const risks = [
+      { category: "Market", risk: "Traffic volatility", score: 6, mitigation: "Diversify channels" },
+      { category: "Operational", risk: "Task queue saturation", score: 4, mitigation: "Scale workers" },
+      { category: "Financial", risk: "Low conversion efficiency", score: 5, mitigation: "Optimize funnel" },
+    ];
+    const highPriority = risks.filter((r) => r.score >= 6);
+    const avg = risks.reduce((sum, r) => sum + r.score, 0) / risks.length;
+    return {
+      risks_identified: risks.length,
+      high_priority_risks: highPriority,
+      overall_risk_score: Math.round(avg * 100) / 100,
+    };
+  }
+
+  private coordinateAgents(inputData: Record<string, unknown>): Record<string, unknown> {
+    const taskDescription = String(inputData.task || "Collaborative objective");
+    const agentIds = Array.isArray(inputData.agents)
+      ? (inputData.agents as string[])
+      : ["researcher", "creator", "marketer"];
+    const collaborationId = `collab_${Math.floor(Date.now() / 1000)}`;
+
+    for (const agentId of agentIds) {
+      this.messageBus.createTask(
+        "collaborative",
+        taskDescription,
+        agentId,
+        MessagePriority.HIGH,
+        null,
+        { collaboration_id: collaborationId, objective: taskDescription }
+      );
+    }
+    return {
+      collaboration_id: collaborationId,
+      agents_coordinated: agentIds.length,
+    };
+  }
+
+  private optimizeRevenue(): Record<string, unknown> {
+    const current = this.revenueGoals.monthly.current;
+    const initiatives = [
+      { area: "pricing", action: "Review offer packaging", impact_estimate: 800 },
+      { area: "retention", action: "Email reactivation flow", impact_estimate: 500 },
+      { area: "acquisition", action: "Focus high-intent channels", impact_estimate: 900 },
+    ];
+    const totalImpact = initiatives.reduce((sum, i) => sum + i.impact_estimate, 0);
+    return {
+      current_monthly_revenue: current,
+      projected_monthly_revenue: current + totalImpact,
+      initiatives,
+    };
+  }
+
+  private assignStrategyTasks(strategy: { focus_areas: Array<Record<string, unknown>> }): void {
+    for (const focus of strategy.focus_areas) {
+      this.messageBus.createTask(
+        "strategy_execution",
+        `Execute: ${focus.action}`,
+        String(focus.agent),
+        MessagePriority.HIGH,
+        null,
+        { focus_area: focus }
+      );
+    }
+  }
+
+  private autoApprove(decision: Decision): void {
+    if (this.killSwitch) {
+      decision.status = "blocked_by_killswitch";
+      return;
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+    if (today > this.lastBudgetReset) {
+      this.dailySpend = 0;
+      this.lastBudgetReset = today;
+    }
+
+    if (this.dailySpend + decision.estimated_cost > this.maxDailyBudget) {
+      decision.status = "blocked_by_budget";
+      return;
+    }
+
+    decision.status = "approved";
+    decision.decided_at = new Date();
+    this.dailySpend += decision.estimated_cost;
+    this.completedDecisions.push(decision);
+    this.pendingDecisions = this.pendingDecisions.filter((d) => d.id !== decision.id);
+  }
+
+  protected agentLoop(): void {
+    this.updateRevenueTracking();
+    this.checkPendingDecisions();
+    this.monitorAgentHealth();
+  }
+
+  private updateRevenueTracking(): void {
+    const todayResults = this.memory.query({ searchKey: "task_result:", limit: 100 });
+    let revenueTotal = 0;
+    for (const entry of todayResults) {
+      const value = entry.value as Record<string, unknown> | null;
+      const result = (value?.result as Record<string, unknown> | undefined) || {};
+      const val = Number(result.revenue_generated ?? result.revenue ?? 0);
+      if (!Number.isNaN(val)) {
+        revenueTotal += val;
+      }
+    }
+
+    this.revenueGoals.daily.update(revenueTotal);
+    this.revenueGoals.weekly.update(revenueTotal * 3);
+    this.revenueGoals.monthly.update(revenueTotal * 12);
+
+    this.memory.storeShared(
+      "revenue_goals",
+      {
+        daily: {
+          target: this.revenueGoals.daily.target,
+          current: this.revenueGoals.daily.current,
+          progress: this.revenueGoals.daily.progress,
+          on_track: this.revenueGoals.daily.on_track,
+        },
+        weekly: {
+          target: this.revenueGoals.weekly.target,
+          current: this.revenueGoals.weekly.current,
+          progress: this.revenueGoals.weekly.progress,
+          on_track: this.revenueGoals.weekly.on_track,
+        },
+        monthly: {
+          target: this.revenueGoals.monthly.target,
+          current: this.revenueGoals.monthly.current,
+          progress: this.revenueGoals.monthly.progress,
+          on_track: this.revenueGoals.monthly.on_track,
+        },
+      },
+      0.9
+    );
+  }
+
+  private checkPendingDecisions(): void {
+    for (const decision of [...this.pendingDecisions]) {
+      if (decision.estimated_impact > this.humanApprovalLimit) {
+        if (this.onApprovalRequired) {
+          this.onApprovalRequired({
+            id: decision.id,
+            subject: decision.description,
+            estimated_impact: decision.estimated_impact,
+          });
+        }
+      } else {
+        this.autoApprove(decision);
+      }
+    }
+  }
+
+  private monitorAgentHealth(): void {
+    const agentStatus = this.messageBus.getAgentStatus();
+    for (const [agentId, status] of Object.entries(agentStatus)) {
+      if (status.status === "offline" && this.onAlert) {
+        this.onAlert(`Agent ${agentId} is offline`, "warning");
+      }
+    }
+  }
+
+  receiveReport(agentId: string, report: Record<string, unknown>): void {
+    this.memory.storeShared(
+      `report:${agentId}:${Math.floor(Date.now() / 1000)}`,
+      report,
+      0.8
+    );
+    const reportedRevenue = Number(report.revenue_generated ?? report.revenue ?? 0);
+    if (reportedRevenue > 0) {
+      this.revenueGoals.daily.update(this.revenueGoals.daily.current + reportedRevenue);
+    }
+  }
+
+  broadcastDirective(directive: string, data: Record<string, unknown> = {}): void {
+    this.messageBus.sendBroadcast(this.agentId, directive, data, MessagePriority.HIGH);
+  }
+
+  getDashboardData(): Record<string, unknown> {
+    const agents = this.messageBus.getAgentStatus();
+    const online = Object.values(agents).filter((a) => a.status === "online").length;
+
+    return {
+      revenue: {
+        daily: this.revenueGoals.daily.current,
+        daily_target: this.revenueGoals.daily.target,
+        daily_progress: this.revenueGoals.daily.progress,
+        weekly: this.revenueGoals.weekly.current,
+        weekly_target: this.revenueGoals.weekly.target,
+        monthly: this.revenueGoals.monthly.current,
+        monthly_target: this.revenueGoals.monthly.target,
+      },
+      agents: {
+        total: Object.keys(agents).length,
+        online,
+        performance: agents,
+      },
+      campaigns: { active: this.activeCampaigns.length },
+      decisions: {
+        pending: this.pendingDecisions.length,
+        completed: this.completedDecisions.length,
+      },
+      alerts: this.getActiveAlerts(),
+    };
+  }
+
+  private getActiveAlerts(): Array<Record<string, unknown>> {
+    const alerts = this.memory.retrieve<Array<Record<string, unknown>>>("alerts", []);
+    if (!Array.isArray(alerts)) return [];
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    return alerts.slice(-20).filter((alert) => {
+      const ts = typeof alert.timestamp === "string" ? Date.parse(alert.timestamp) : NaN;
+      return Number.isNaN(ts) || ts >= cutoff;
+    });
+  }
+}
