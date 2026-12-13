@@ -1,7 +1,19 @@
 import crypto from "node:crypto";
 import { AgentCapability, BaseAgent } from "./baseAgent.js";
 import { getConfig } from "./config.js";
+import { getRevenueEngine } from "./revenue.js";
+import { getPersistence, isPromise } from "./persistence.js";
+import type { PersistedDecision } from "./persistence.js";
 import { MessagePriority } from "./messageBus.js";
+
+function safeJsonParse<T>(value: string | null | undefined, fallback: T): T {
+  if (value === null || value === undefined) return fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
 
 function stableScore(seed: string, low = 1, high = 10): number {
   const digest = crypto.createHash("sha256").update(seed, "utf8").digest("hex");
@@ -40,7 +52,13 @@ export interface Decision {
   status: string;
   created_at: Date;
   decided_at?: Date;
+  decided_by?: string;
+  reason?: string;
   result?: Record<string, unknown>;
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
 }
 
 export class DirectorAgent extends BaseAgent {
@@ -80,8 +98,74 @@ export class DirectorAgent extends BaseAgent {
 
     this.maxDailyBudget = cfg.system.max_daily_budget;
     this.killSwitch = cfg.system.emergency_kill_switch;
-    this.autoApprovalLimit = Number(config.auto_approval_limit ?? 100);
-    this.humanApprovalLimit = Number(config.human_approval_limit ?? 1000);
+    this.autoApprovalLimit = Number(config.auto_approval_limit ?? cfg.system.auto_approval_limit ?? 100);
+    this.humanApprovalLimit = Number(
+      config.human_approval_limit ?? cfg.system.require_human_approval_above ?? 1000
+    );
+
+    this.loadFromPersistence();
+  }
+
+  private loadFromPersistence(): void {
+    try {
+      const result = getPersistence().loadDecisions();
+      const apply = (rows: PersistedDecision[]) => {
+        this.pendingDecisions = [];
+        this.completedDecisions = [];
+        for (const row of rows) {
+          const decision: Decision = {
+            id: row.id,
+            decision_type: row.decision_type,
+            description: row.description,
+            agents_involved: safeJsonParse<string[]>(row.agents_involved_json, []),
+            estimated_impact: row.estimated_impact,
+            estimated_cost: row.estimated_cost,
+            status: row.status,
+            created_at: new Date(row.created_at),
+            decided_at: row.decided_at ? new Date(row.decided_at) : undefined,
+            decided_by: row.decided_by ?? undefined,
+            reason: row.reason ?? undefined,
+            result: row.result_json ? safeJsonParse<Record<string, unknown>>(row.result_json, {}) : undefined,
+          };
+          if (decision.status === "pending" || decision.status === "awaiting_human_approval") {
+            this.pendingDecisions.push(decision);
+          } else {
+            this.completedDecisions.push(decision);
+          }
+        }
+      };
+      if (isPromise(result)) {
+        void result.then(apply).catch((err) => {
+          console.warn("[Director] Could not load persisted decisions:", err);
+        });
+        return;
+      }
+      apply(result);
+    } catch (err) {
+      console.warn("[Director] Could not load persisted decisions:", err);
+    }
+  }
+
+  private persistDecision(decision: Decision): void {
+    try {
+      const r = getPersistence().saveDecision({
+        id: decision.id,
+        decision_type: decision.decision_type,
+        description: decision.description,
+        agents_involved_json: JSON.stringify(decision.agents_involved || []),
+        estimated_impact: decision.estimated_impact,
+        estimated_cost: decision.estimated_cost,
+        status: decision.status,
+        created_at: decision.created_at.toISOString(),
+        decided_at: decision.decided_at ? decision.decided_at.toISOString() : null,
+        decided_by: decision.decided_by ?? null,
+        reason: decision.reason ?? null,
+        result_json: decision.result ? JSON.stringify(decision.result) : null,
+      });
+      if (isPromise(r)) void r.catch((err) => console.warn("[Director] Could not persist decision:", err));
+    } catch (err) {
+      console.warn("[Director] Could not persist decision:", err);
+    }
   }
 
   async executeTask(
@@ -149,7 +233,7 @@ export class DirectorAgent extends BaseAgent {
     ];
 
     const strategy = {
-      id: `strategy_${Math.floor(Date.now() / 1000)}`,
+      id: makeId("strategy"),
       horizon,
       focus_areas: focusAreas,
       created_at: new Date().toISOString(),
@@ -166,6 +250,9 @@ export class DirectorAgent extends BaseAgent {
 
   private resourceAllocation(inputData: Record<string, unknown>): Record<string, unknown> {
     const totalBudget = Number(inputData.budget ?? 500);
+    if (!Number.isFinite(totalBudget) || totalBudget < 0) {
+      return { error: "budget must be a non-negative number" };
+    }
     const priorities = Array.isArray(inputData.priorities) && inputData.priorities.length > 0
       ? (inputData.priorities as Array<Record<string, unknown>>)
       : [{ agent: "marketer" }, { agent: "creator" }, { agent: "sales" }];
@@ -205,35 +292,36 @@ export class DirectorAgent extends BaseAgent {
     const values = Object.values(scores);
     const overallScore =
       Math.round((values.reduce((a, b) => a + b, 0) / values.length) * 100) / 100;
-    const decisionStatus = overallScore >= 6.5 ? "pursue" : "defer";
+    const estimatedImpact = Math.round(overallScore * 500 * 100) / 100;
 
     const decision: Decision = {
-      id: `opp_${Math.floor(Date.now() / 1000)}`,
+      id: makeId("opp"),
       decision_type: "opportunity",
       description: String(opportunity),
       agents_involved: ["researcher", "creator"],
-      estimated_impact: overallScore * 500,
+      estimated_impact: estimatedImpact,
       estimated_cost: 0,
       status: "pending",
       created_at: new Date(),
     };
-    this.pendingDecisions.push(decision);
 
-    if (decision.estimated_impact <= this.autoApprovalLimit) {
-      this.autoApprove(decision);
-    }
+    this.pendingDecisions.push(decision);
+    this.resolveDecision(decision);
+    this.persistDecision(decision);
 
     return {
       decision_id: decision.id,
       scores,
       overall_score: overallScore,
-      decision: decisionStatus,
+      estimated_impact: estimatedImpact,
+      decision: decision.status === "approved" ? "pursue" : decision.status === "awaiting_human_approval" ? "awaiting_human_approval" : "defer",
+      status: decision.status,
     };
   }
 
   private orchestrateCampaign(inputData: Record<string, unknown>): Record<string, unknown> {
     const campaignName = String(inputData.name || "Campaign");
-    const campaignId = `campaign_${Math.floor(Date.now() / 1000)}`;
+    const campaignId = makeId("campaign");
     const plan: Array<[string, string]> = [
       ["researcher", "scan_trends"],
       ["creator", "create_blog_post"],
@@ -266,15 +354,17 @@ export class DirectorAgent extends BaseAgent {
     const period = String(inputData.period || "weekly");
     const agentsStatus = this.messageBus.getAgentStatus();
     const online = Object.values(agentsStatus).filter((a) => a.status === "online").length;
+    const totals = getRevenueEngine().getTotals();
     return {
       period,
       generated_at: new Date().toISOString(),
       agents_online: online,
       active_campaigns: this.activeCampaigns.length,
       revenue: {
-        daily: this.revenueGoals.daily.current,
-        weekly: this.revenueGoals.weekly.current,
-        monthly: this.revenueGoals.monthly.current,
+        daily: totals.daily,
+        weekly: totals.weekly,
+        monthly: totals.monthly,
+        total: totals.total,
       },
     };
   }
@@ -299,7 +389,7 @@ export class DirectorAgent extends BaseAgent {
     const agentIds = Array.isArray(inputData.agents)
       ? (inputData.agents as string[])
       : ["researcher", "creator", "marketer"];
-    const collaborationId = `collab_${Math.floor(Date.now() / 1000)}`;
+    const collaborationId = makeId("collab");
 
     for (const agentId of agentIds) {
       this.messageBus.createTask(
@@ -318,7 +408,8 @@ export class DirectorAgent extends BaseAgent {
   }
 
   private optimizeRevenue(): Record<string, unknown> {
-    const current = this.revenueGoals.monthly.current;
+    const totals = getRevenueEngine().getTotals();
+    const current = totals.monthly;
     const initiatives = [
       { area: "pricing", action: "Review offer packaging", impact_estimate: 800 },
       { area: "retention", action: "Email reactivation flow", impact_estimate: 500 },
@@ -345,28 +436,115 @@ export class DirectorAgent extends BaseAgent {
     }
   }
 
-  private autoApprove(decision: Decision): void {
+  private resolveDecision(decision: Decision): void {
+    if (decision.status !== "pending") return;
+
     if (this.killSwitch) {
-      decision.status = "blocked_by_killswitch";
+      this.blockDecision(decision, "blocked_by_killswitch", "Emergency kill switch is enabled");
       return;
     }
 
+    this.resetDailyBudgetIfNeeded();
+
+    if (decision.estimated_impact > this.humanApprovalLimit) {
+      decision.status = "awaiting_human_approval";
+      this.persistDecision(decision);
+      if (this.onApprovalRequired) {
+        this.onApprovalRequired({
+          id: decision.id,
+          subject: decision.description,
+          estimated_impact: decision.estimated_impact,
+          status: decision.status,
+        });
+      }
+      return;
+    }
+
+    // Within human-approval threshold: auto-approve if within budget.
+    this.autoApprove(decision);
+  }
+
+  private resetDailyBudgetIfNeeded(): void {
     const today = new Date().toISOString().slice(0, 10);
     if (today > this.lastBudgetReset) {
       this.dailySpend = 0;
       this.lastBudgetReset = today;
     }
+  }
+
+  private blockDecision(decision: Decision, status: string, reason: string): void {
+    decision.status = status;
+    decision.decided_at = new Date();
+    decision.reason = reason;
+    this.completedDecisions.push(decision);
+    this.pendingDecisions = this.pendingDecisions.filter((d) => d.id !== decision.id);
+    this.persistDecision(decision);
+  }
+
+  private autoApprove(decision: Decision): void {
+    if (decision.status !== "pending") return;
+
+    if (this.killSwitch) {
+      this.blockDecision(decision, "blocked_by_killswitch", "Emergency kill switch is enabled");
+      return;
+    }
+
+    this.resetDailyBudgetIfNeeded();
 
     if (this.dailySpend + decision.estimated_cost > this.maxDailyBudget) {
-      decision.status = "blocked_by_budget";
+      this.blockDecision(decision, "blocked_by_budget", "Daily budget limit exceeded");
       return;
     }
 
     decision.status = "approved";
     decision.decided_at = new Date();
+    decision.decided_by = "system";
     this.dailySpend += decision.estimated_cost;
     this.completedDecisions.push(decision);
     this.pendingDecisions = this.pendingDecisions.filter((d) => d.id !== decision.id);
+    this.persistDecision(decision);
+  }
+
+  resolveApproval(
+    decisionId: string,
+    approved: boolean,
+    approver = "human",
+    reason = ""
+  ): { ok: boolean; status: string; error?: string } {
+    const decision = this.pendingDecisions.find((d) => d.id === decisionId);
+    if (!decision) {
+      return { ok: false, status: "not_found", error: `Decision not found: ${decisionId}` };
+    }
+
+    if (approved) {
+      if (this.killSwitch) {
+        this.blockDecision(decision, "blocked_by_killswitch", "Emergency kill switch is enabled");
+        return { ok: true, status: decision.status };
+      }
+      this.resetDailyBudgetIfNeeded();
+      if (this.dailySpend + decision.estimated_cost > this.maxDailyBudget) {
+        this.blockDecision(decision, "blocked_by_budget", "Daily budget limit exceeded");
+        return { ok: true, status: decision.status };
+      }
+      decision.status = "approved";
+      decision.decided_at = new Date();
+      decision.decided_by = approver;
+      decision.reason = reason || undefined;
+      this.dailySpend += decision.estimated_cost;
+      this.completedDecisions.push(decision);
+      this.pendingDecisions = this.pendingDecisions.filter((d) => d.id !== decision.id);
+      this.persistDecision(decision);
+      return { ok: true, status: decision.status };
+    }
+
+    decision.status = "rejected";
+    decision.decided_at = new Date();
+    decision.decided_by = approver;
+    decision.reason = reason || undefined;
+    this.completedDecisions.push(decision);
+    this.pendingDecisions = this.pendingDecisions.filter((d) => d.id !== decision.id);
+    this.persistDecision(decision);
+    return { ok: true, status: decision.status };
   }
 
   protected agentLoop(): void {
@@ -376,20 +554,11 @@ export class DirectorAgent extends BaseAgent {
   }
 
   private updateRevenueTracking(): void {
-    const todayResults = this.memory.query({ searchKey: "task_result:", limit: 100 });
-    let revenueTotal = 0;
-    for (const entry of todayResults) {
-      const value = entry.value as Record<string, unknown> | null;
-      const result = (value?.result as Record<string, unknown> | undefined) || {};
-      const val = Number(result.revenue_generated ?? result.revenue ?? 0);
-      if (!Number.isNaN(val)) {
-        revenueTotal += val;
-      }
-    }
-
-    this.revenueGoals.daily.update(revenueTotal);
-    this.revenueGoals.weekly.update(revenueTotal * 3);
-    this.revenueGoals.monthly.update(revenueTotal * 12);
+    // Canonical source of truth: the RevenueEngine ledger (real recorded entries).
+    const totals = getRevenueEngine().getTotals();
+    this.revenueGoals.daily.update(totals.daily);
+    this.revenueGoals.weekly.update(totals.weekly);
+    this.revenueGoals.monthly.update(totals.monthly);
 
     this.memory.storeShared(
       "revenue_goals",
@@ -412,6 +581,9 @@ export class DirectorAgent extends BaseAgent {
           progress: this.revenueGoals.monthly.progress,
           on_track: this.revenueGoals.monthly.on_track,
         },
+        total_recorded: totals.total,
+        source: "revenue_engine_ledger",
+        updated_at: new Date().toISOString(),
       },
       0.9
     );
@@ -419,17 +591,10 @@ export class DirectorAgent extends BaseAgent {
 
   private checkPendingDecisions(): void {
     for (const decision of [...this.pendingDecisions]) {
-      if (decision.estimated_impact > this.humanApprovalLimit) {
-        if (this.onApprovalRequired) {
-          this.onApprovalRequired({
-            id: decision.id,
-            subject: decision.description,
-            estimated_impact: decision.estimated_impact,
-          });
-        }
-      } else {
-        this.autoApprove(decision);
+      if (decision.status === "awaiting_human_approval") {
+        continue; // already escalated; do not spam
       }
+      this.resolveDecision(decision);
     }
   }
 
@@ -439,18 +604,38 @@ export class DirectorAgent extends BaseAgent {
       if (status.status === "offline" && this.onAlert) {
         this.onAlert(`Agent ${agentId} is offline`, "warning");
       }
+
+      // Detect stale heartbeats (agent registered but no heartbeat for > 2 minutes).
+      const last = status.last_heartbeat instanceof Date
+        ? status.last_heartbeat.getTime()
+        : Date.parse(String(status.last_heartbeat));
+      if (Number.isFinite(last) && Date.now() - last > 2 * 60 * 1000 && this.onAlert) {
+        this.onAlert(`Agent ${agentId} heartbeat is stale`, "warning");
+      }
     }
   }
 
   receiveReport(agentId: string, report: Record<string, unknown>): void {
     this.memory.storeShared(
-      `report:${agentId}:${Math.floor(Date.now() / 1000)}`,
+      `report:${agentId}:${Date.now()}`,
       report,
       0.8
     );
+
     const reportedRevenue = Number(report.revenue_generated ?? report.revenue ?? 0);
-    if (reportedRevenue > 0) {
-      this.revenueGoals.daily.update(this.revenueGoals.daily.current + reportedRevenue);
+    if (Number.isFinite(reportedRevenue) && reportedRevenue > 0) {
+      // Record into the canonical ledger. Goals are refreshed from the ledger.
+      getRevenueEngine().record({
+        stream: String(report.revenue_stream ?? "services"),
+        source: String(report.source ?? agentId),
+        amount: reportedRevenue,
+        metadata: {
+          agent_id: agentId,
+          task_type: report.task_type,
+          simulated: true,
+        },
+      });
+      this.updateRevenueTracking();
     }
   }
 
@@ -461,6 +646,7 @@ export class DirectorAgent extends BaseAgent {
   getDashboardData(): Record<string, unknown> {
     const agents = this.messageBus.getAgentStatus();
     const online = Object.values(agents).filter((a) => a.status === "online").length;
+    const totals = getRevenueEngine().getTotals();
 
     return {
       revenue: {
@@ -471,6 +657,8 @@ export class DirectorAgent extends BaseAgent {
         weekly_target: this.revenueGoals.weekly.target,
         monthly: this.revenueGoals.monthly.current,
         monthly_target: this.revenueGoals.monthly.target,
+        total_recorded: totals.total,
+        source: "revenue_engine_ledger",
       },
       agents: {
         total: Object.keys(agents).length,
@@ -480,10 +668,27 @@ export class DirectorAgent extends BaseAgent {
       campaigns: { active: this.activeCampaigns.length },
       decisions: {
         pending: this.pendingDecisions.length,
+        awaiting_human_approval: this.pendingDecisions.filter(
+          (d) => d.status === "awaiting_human_approval"
+        ).length,
         completed: this.completedDecisions.length,
       },
       alerts: this.getActiveAlerts(),
     };
+  }
+
+  getPendingApprovals(): Array<Record<string, unknown>> {
+    return this.pendingDecisions
+      .filter((d) => d.status === "awaiting_human_approval")
+      .map((d) => ({
+        id: d.id,
+        type: d.decision_type,
+        description: d.description,
+        estimated_impact: d.estimated_impact,
+        estimated_cost: d.estimated_cost,
+        created_at: d.created_at.toISOString(),
+        status: d.status,
+      }));
   }
 
   private getActiveAlerts(): Array<Record<string, unknown>> {

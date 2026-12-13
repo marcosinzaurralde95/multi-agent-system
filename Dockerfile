@@ -1,15 +1,23 @@
-FROM python:3.11-slim
-
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
+FROM node:22-slim
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install dependencies first for better layer caching.
+COPY package.json package-lock.json* ./
+RUN npm install --ignore-scripts
 
-COPY . .
+# Copy source and build.
+COPY tsconfig.json ./
+COPY server.ts ./
+COPY src ./src
+COPY public ./public
 
-EXPOSE 8050
+RUN npm run build
+RUN mkdir -p /app/data
 
-CMD ["python", "start.py", "run"]
+ENV NODE_ENV=production
+ENV PORT=3000
+
+EXPOSE 3000
+
+CMD ["node", "dist/server.js"]

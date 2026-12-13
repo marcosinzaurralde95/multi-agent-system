@@ -1,13 +1,17 @@
 import { getEnvConfig } from "./config.js";
 
+const DEFAULT_TIMEOUT_MS = 15_000;
+
 export class LLMService {
   private env = getEnvConfig();
   public enabled: boolean;
   public model: string;
+  public timeoutMs: number;
 
-  constructor() {
+  constructor(options?: { timeoutMs?: number }) {
     this.enabled = Boolean(this.env.OPENAI_API_KEY && this.env.OPENAI_BASE_URL);
     this.model = this.env.OPENROUTER_MODEL;
+    this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     if (this.enabled) {
       console.info(`[LLMService] Enabled with model: ${this.model}`);
     } else {
@@ -126,10 +130,14 @@ export class LLMService {
       ],
     };
 
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+
     try {
       const baseUrl = this.env.OPENAI_BASE_URL.replace(/\/+$/, "");
       const res = await fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${this.env.OPENAI_API_KEY}`,
@@ -164,8 +172,11 @@ export class LLMService {
         generated_at: new Date().toISOString(),
       };
     } catch (err) {
-      console.warn(`[LLMService] Request failed for ${agentId}:${taskType}:`, err);
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn(`[LLMService] Request failed for ${agentId}:${taskType}: ${message}`);
       return fallback;
+    } finally {
+      clearTimeout(timeout);
     }
   }
 }
@@ -177,4 +188,8 @@ export function getLLMService(): LLMService {
     _llmService = new LLMService();
   }
   return _llmService;
+}
+
+export function resetLLMServiceForTests(): void {
+  _llmService = null;
 }

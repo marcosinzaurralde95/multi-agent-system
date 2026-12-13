@@ -1,21 +1,29 @@
 {
   "name": "matrix-agentic-money-system",
   "version": "1.0.0",
-  "description": "MAMS - Matrix Agentic Money System: Multi-agent autonomous orchestrator and monitoring dashboard.",
+  "description": "MAMS - Matrix Agentic Money System: multi-agent orchestrator and monitoring dashboard (simulation scaffold).",
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "tsc",
+    "build": "tsc && node -e \"const fs=require('fs'); fs.cpSync('public','dist/public',{recursive:true});\"",
     "start": "node dist/server.js",
-    "lint": "tsc --noEmit"
+    "typecheck": "tsc --noEmit -p tsconfig.check.json",
+    "lint": "tsc --noEmit -p tsconfig.check.json",
+    "test": "node --import tsx --test --test-reporter=spec \"tests/*.test.ts\"",
+    "clean": "node -e \"const fs=require('fs'); fs.rmSync('dist',{recursive:true,force:true});\""
   },
   "dependencies": {
     "dotenv": "^16.4.7",
-    "express": "^4.21.2"
+    "express": "^4.21.2",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.0",
+    "@types/pg": "^8.23.1",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   }

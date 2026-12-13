@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: mams
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: AUTO_APPROVAL_LIMIT
+        value: "100"
+      - key: MAX_DAILY_SPEND
+        value: "500"
+      - key: REVENUE_TARGET
+        value: "10000"
+      - key: OPENROUTER_MODEL
+        value: openai/gpt-4o-mini
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        sync: false
+      - key: TICK_SECRET
+        generateValue: true

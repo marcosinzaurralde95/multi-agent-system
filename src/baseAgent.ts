@@ -51,7 +51,6 @@ export abstract class BaseAgent {
   public status: AgentStatus = AgentStatus.IDLE;
   public metrics: AgentMetrics;
   public currentTask: string | null = null;
-  public taskHistory: Array<Record<string, unknown>> = [];
 
   protected messageBus: MessageBus;
   protected memory: SharedMemory;
@@ -106,6 +105,7 @@ export abstract class BaseAgent {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.status = AgentStatus.IDLE;
 
     this.messageBus.registerAgent(
       this.agentId,
@@ -128,7 +128,19 @@ export abstract class BaseAgent {
       clearInterval(this.loopTimer);
       this.loopTimer = null;
     }
+    this.status = AgentStatus.OFFLINE;
     this.messageBus.unregisterAgent(this.agentId);
+  }
+
+  /** Process pending messages once. Safe to call from serverless/tick endpoints. */
+  public async drainOnce(): Promise<void> {
+    if (this.processingTick) return;
+    this.processingTick = true;
+    try {
+      await this.tick();
+    } finally {
+      this.processingTick = false;
+    }
   }
 
   private async tick(): Promise<void> {
@@ -136,6 +148,10 @@ export abstract class BaseAgent {
       this.messageBus.heartbeat(this.agentId);
       await this.processMessages();
       this.agentLoop();
+      // Recover from transient loop errors once a tick completes successfully.
+      if (this.status === AgentStatus.ERROR && !this.currentTask) {
+        this.status = AgentStatus.IDLE;
+      }
     } catch (err) {
       console.error(`[Agent ${this.agentId}] Loop error:`, err);
       this.status = AgentStatus.ERROR;
@@ -183,7 +199,11 @@ export abstract class BaseAgent {
   private async handleTaskAssign(message: Message): Promise<void> {
     let taskData = message.content as Record<string, unknown>;
     if (typeof taskData === "string") {
-      taskData = JSON.parse(taskData);
+      try {
+        taskData = JSON.parse(taskData) as Record<string, unknown>;
+      } catch {
+        taskData = { raw: taskData };
+      }
     }
 
     const taskId = String(taskData.id || "");
@@ -191,11 +211,25 @@ export abstract class BaseAgent {
     const description = String(taskData.description || "");
     let inputData = (taskData.input_data || {}) as Record<string, unknown>;
     if (typeof inputData === "string") {
-      inputData = JSON.parse(inputData);
+      try {
+        inputData = JSON.parse(inputData) as Record<string, unknown>;
+      } catch {
+        inputData = { raw: inputData };
+      }
+    }
+
+    if (!taskId || !taskType) {
+      console.warn(`[Agent ${this.agentId}] Ignoring malformed task assignment`);
+      return;
+    }
+
+    if (this.onTaskReceived) {
+      this.onTaskReceived(taskData);
     }
 
     this.currentTask = taskId;
     this.status = AgentStatus.WORKING;
+    this.messageBus.updateTaskStatus(taskId, "in_progress");
     const startMs = Date.now();
 
     try {
