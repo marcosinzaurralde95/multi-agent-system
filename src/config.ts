@@ -44,7 +44,6 @@ export interface AppConfig {
   dashboard: Record<string, unknown>;
   database: Record<string, unknown>;
   scheduler: Record<string, unknown>;
-  security: Record<string, unknown>;
 }
 
 export interface EnvConfig {
@@ -55,6 +54,13 @@ export interface EnvConfig {
   AUTO_APPROVAL_LIMIT: number;
   MAX_DAILY_SPEND: number;
   REVENUE_TARGET: number;
+  PORT: number;
+}
+
+function asNumber(value: string | undefined, fallback: number): number {
+  if (value === undefined || value === "") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
 }
 
 const DEFAULT_CONFIG: AppConfig = {
@@ -64,9 +70,9 @@ const DEFAULT_CONFIG: AppConfig = {
     mode: "autonomous",
     log_level: process.env.LOG_LEVEL || "INFO",
     timezone: "America/New_York",
-    auto_approval_limit: Number(process.env.AUTO_APPROVAL_LIMIT || 100),
+    auto_approval_limit: asNumber(process.env.AUTO_APPROVAL_LIMIT, 100),
     require_human_approval_above: 1000,
-    max_daily_budget: Number(process.env.MAX_DAILY_SPEND || 500),
+    max_daily_budget: asNumber(process.env.MAX_DAILY_SPEND, 500),
     max_concurrent_agents: 10,
     task_timeout_seconds: 300,
     retry_attempts: 3,
@@ -75,7 +81,7 @@ const DEFAULT_CONFIG: AppConfig = {
   revenue_targets: {
     daily: 333,
     weekly: 2333,
-    monthly: Number(process.env.REVENUE_TARGET || 10000),
+    monthly: asNumber(process.env.REVENUE_TARGET, 10000),
     yearly: 120000,
   },
   director: {
@@ -129,7 +135,7 @@ const DEFAULT_CONFIG: AppConfig = {
     role: "Financial Operations Specialist",
   },
   dashboard: {
-    port: 3000,
+    port: asNumber(process.env.PORT, 3000),
     refresh_seconds: 5,
   },
   database: {
@@ -138,13 +144,6 @@ const DEFAULT_CONFIG: AppConfig = {
   },
   scheduler: {
     timezone: "America/New_York",
-  },
-  security: {
-    api_key_rotation_days: 90,
-    require_2fa: true,
-    audit_log_enabled: true,
-    max_login_attempts: 3,
-    session_timeout_minutes: 30,
   },
 };
 
@@ -165,9 +164,10 @@ export function getEnvConfig(): EnvConfig {
       OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
       OPENROUTER_MODEL: process.env.OPENROUTER_MODEL || "openai/gpt-4o-mini",
       LOG_LEVEL: process.env.LOG_LEVEL || "INFO",
-      AUTO_APPROVAL_LIMIT: Number(process.env.AUTO_APPROVAL_LIMIT || 100),
-      MAX_DAILY_SPEND: Number(process.env.MAX_DAILY_SPEND || 500),
-      REVENUE_TARGET: Number(process.env.REVENUE_TARGET || 10000),
+      AUTO_APPROVAL_LIMIT: asNumber(process.env.AUTO_APPROVAL_LIMIT, 100),
+      MAX_DAILY_SPEND: asNumber(process.env.MAX_DAILY_SPEND, 500),
+      REVENUE_TARGET: asNumber(process.env.REVENUE_TARGET, 10000),
+      PORT: asNumber(process.env.PORT, 3000),
     };
   }
   return _envConfig;
@@ -182,7 +182,7 @@ export function validateRuntime(requireOpenRouter = false): { config: AppConfig;
     if (!env.OPENAI_BASE_URL) missing.push("OPENAI_BASE_URL");
     if (missing.length > 0) {
       throw new ConfigValidationError(
-        `Missing required OpenRouter environment variables: ${missing.join(", ")}`
+        `Missing required OpenAI-compatible API environment variables: ${missing.join(", ")}`
       );
     }
   }
@@ -190,9 +190,16 @@ export function validateRuntime(requireOpenRouter = false): { config: AppConfig;
 }
 
 export function getApiKey(provider: string): string | undefined {
-  return process.env[`${provider.toUpperCase()}_API_KEY`];
+  const normalized = provider.toUpperCase().replace(/[^A-Z0-9_]/g, "");
+  if (!normalized) return undefined;
+  return process.env[`${normalized}_API_KEY`];
 }
 
 export function getRevenueTarget(period: keyof RevenueTargets = "monthly"): number {
   return getConfig().revenue_targets[period] ?? 10000;
+}
+
+export function resetConfigForTests(): void {
+  _config = null;
+  _envConfig = null;
 }

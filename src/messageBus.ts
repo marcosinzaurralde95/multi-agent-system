@@ -87,12 +87,13 @@ export class MessageBus {
 
   registerAgent(agentId: string, agentType: string, capabilities: string[] = []): void {
     const now = new Date();
+    const existing = this.agents.get(agentId);
     this.agents.set(agentId, {
       id: agentId,
       type: agentType,
       capabilities,
       status: "online",
-      registered_at: now,
+      registered_at: existing?.registered_at ?? now,
       last_heartbeat: now,
     });
   }
@@ -101,7 +102,8 @@ export class MessageBus {
     const info = this.agents.get(agentId);
     if (info) {
       info.status = "offline";
-      this.agents.delete(agentId);
+      info.last_heartbeat = new Date();
+      this.agents.set(agentId, info);
     }
   }
 
@@ -113,6 +115,9 @@ export class MessageBus {
     const info = this.agents.get(agentId);
     if (info) {
       info.last_heartbeat = new Date();
+      if (info.status !== "online") {
+        info.status = "online";
+      }
     }
   }
 
@@ -150,6 +155,7 @@ export class MessageBus {
       list.push(msg);
       this.mailboxes.set(recipient, list);
     } else {
+      // Broadcast: deliver to all known agents (including offline) so they can drain later.
       for (const agentId of this.agents.keys()) {
         const list = this.mailboxes.get(agentId) || [];
         list.push(msg);
@@ -233,7 +239,7 @@ export class MessageBus {
     if (pattern === "*") return true;
     if (pattern === message.sender) return true;
     if (pattern === message.recipient) return true;
-    if (message.subject.toLowerCase().includes(pattern)) return true;
+    if (message.subject.toLowerCase().includes(pattern.toLowerCase())) return true;
     if (message.type === pattern) return true;
     return false;
   }
@@ -325,7 +331,7 @@ export class MessageBus {
         creator,
         MessageType.TASK_RESULT,
         `Task ${status}: ${task.type}`,
-        task
+        { task_id: task.id, status, output_data: outputData, error }
       );
     }
     return true;
@@ -351,15 +357,50 @@ export class MessageBus {
     task.status = "pending";
     task.retry_count += 1;
     task.error = null;
+    task.completed_at = null;
 
     this.sendMessage(
       "system",
       task.assigned_to,
       MessageType.TASK_ASSIGN,
       `Retry task: ${task.type}`,
-      task
+      {
+        id: task.id,
+        type: task.type,
+        description: task.description,
+        assigned_to: task.assigned_to,
+        status: task.status,
+        priority: task.priority,
+        input_data: task.input_data,
+        metadata: task.metadata,
+      }
     );
     return true;
+  }
+
+  pruneCompletedTasks(keepLast = 500): number {
+    const terminal = Array.from(this.pendingTasks.values()).filter(
+      (t) => t.status === "completed" || t.status === "failed"
+    );
+    if (terminal.length <= keepLast) return 0;
+
+    terminal.sort((a, b) => {
+      const at = (a.completed_at || a.created_at).getTime();
+      const bt = (b.completed_at || b.created_at).getTime();
+      return at - bt;
+    });
+
+    const toRemove = new Set(terminal.slice(0, terminal.length - keepLast).map((t) => t.id));
+    for (const id of toRemove) {
+      this.pendingTasks.delete(id);
+    }
+
+    for (const [agentId, queue] of this.taskQueues.entries()) {
+      const filtered = queue.filter((t) => !toRemove.has(t.id));
+      this.taskQueues.set(agentId, filtered);
+    }
+
+    return toRemove.size;
   }
 
   requestApproval(
@@ -375,6 +416,7 @@ export class MessageBus {
       details,
       value,
       status: "pending",
+      requested_at: new Date().toISOString(),
     };
 
     this.sendMessage(
@@ -394,8 +436,8 @@ export class MessageBus {
       recipient: "human",
       subject,
       content,
-      priority: MessagePriority.NORMAL,
-      correlation_id: "",
+      priority: value > 100 ? MessagePriority.HIGH : MessagePriority.NORMAL,
+      correlation_id: approvalId,
       metadata: {},
       created_at: new Date(),
       expires_at: null,
@@ -406,46 +448,50 @@ export class MessageBus {
     return approvalId;
   }
 
-  approve(approvalId: string, approver = "human"): boolean {
-    for (const messages of this.mailboxes.values()) {
-      for (const msg of messages) {
-        const content = msg.content as Record<string, unknown> | null;
-        if (content && content.approval_id === approvalId) {
-          content.status = "approved";
-          content.approver = approver;
-          content.approved_at = new Date().toISOString();
+  getPendingApprovals(): Array<Record<string, unknown>> {
+    const pending = this.mailboxes.get("pending_approvals") || [];
+    return pending
+      .map((m) => (m.content as Record<string, unknown>) || {})
+      .filter((c) => c.status === "pending");
+  }
 
-          this.sendMessage(
-            "system",
-            msg.sender,
-            MessageType.APPROVAL_RESPONSE,
-            "Request Approved",
-            content
-          );
-          return true;
-        }
-      }
-    }
-    return false;
+  approve(approvalId: string, approver = "human"): boolean {
+    return this.resolveApproval(approvalId, true, approver);
   }
 
   reject(approvalId: string, reason = "", approver = "human"): boolean {
-    for (const messages of this.mailboxes.values()) {
-      for (const msg of messages) {
+    return this.resolveApproval(approvalId, false, approver, reason);
+  }
+
+  private resolveApproval(
+    approvalId: string,
+    approved: boolean,
+    approver: string,
+    reason = ""
+  ): boolean {
+    for (const [mailboxId, messages] of this.mailboxes.entries()) {
+      for (let i = 0; i < messages.length; i++) {
+        const msg = messages[i];
         const content = msg.content as Record<string, unknown> | null;
-        if (content && content.approval_id === approvalId) {
-          content.status = "rejected";
-          content.reason = reason;
+        if (content && content.approval_id === approvalId && content.status === "pending") {
+          content.status = approved ? "approved" : "rejected";
           content.approver = approver;
-          content.rejected_at = new Date().toISOString();
+          content.resolved_at = new Date().toISOString();
+          if (!approved) {
+            content.reason = reason;
+          }
 
           this.sendMessage(
             "system",
             msg.sender,
             MessageType.APPROVAL_RESPONSE,
-            "Request Rejected",
+            approved ? "Request Approved" : "Request Rejected",
             content
           );
+
+          // Remove the resolved message from the mailbox (especially pending_approvals).
+          messages.splice(i, 1);
+          this.mailboxes.set(mailboxId, messages);
           return true;
         }
       }
@@ -509,4 +555,8 @@ export function getMessageBus(): MessageBus {
     _messageBus = new MessageBus();
   }
   return _messageBus;
+}
+
+export function resetMessageBusForTests(): void {
+  _messageBus = null;
 }

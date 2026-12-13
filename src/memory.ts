@@ -38,7 +38,7 @@ export interface QueryOptions {
 
 type SubscriberCallback = (key: string, value: unknown) => void;
 
-// MOCKED — in-memory replacement for SQLite + ChromaDB (data lost on container sleep)
+// MOCKED — in-memory replacement for SQLite + ChromaDB (data lost on process restart)
 export class SharedMemory {
   private entries = new Map<string, MemoryEntry>();
   private nextId = 1;
@@ -71,11 +71,11 @@ export class SharedMemory {
       value,
       memory_type: memoryType,
       agent_id: agentId,
-      tags,
+      tags: [...tags],
       importance,
       created_at: now,
       expires_at: expiresAt,
-      metadata,
+      metadata: { ...metadata },
     };
 
     this.entries.set(key, entry);
@@ -110,6 +110,10 @@ export class SharedMemory {
     }> = [];
 
     for (const entry of this.entries.values()) {
+      if (entry.expires_at && Date.now() > entry.expires_at.getTime()) {
+        this.entries.delete(entry.key);
+        continue;
+      }
       if (
         entry.memory_type !== MemoryType.SEMANTIC &&
         entry.memory_type !== MemoryType.LONG_TERM
@@ -149,8 +153,9 @@ export class SharedMemory {
     const now = Date.now();
     const results: MemoryEntry[] = [];
 
-    for (const entry of this.entries.values()) {
+    for (const [key, entry] of this.entries.entries()) {
       if (entry.expires_at && now > entry.expires_at.getTime()) {
+        this.entries.delete(key);
         continue;
       }
       if (memoryType && entry.memory_type !== memoryType) {
@@ -160,8 +165,8 @@ export class SharedMemory {
         continue;
       }
       if (tags && tags.length > 0) {
-        const entryTagStr = JSON.stringify(entry.tags);
-        if (!tags.every((tag) => entryTagStr.includes(tag))) {
+        const hasAll = tags.every((tag) => entry.tags.includes(tag));
+        if (!hasAll) {
           continue;
         }
       }
@@ -247,7 +252,7 @@ export class SharedMemory {
   }
 
   storeResult(agentId: string, operation: string, result: unknown): void {
-    this.store(`result:${agentId}:${operation}:${Math.floor(Date.now() / 1000)}`, result, {
+    this.store(`result:${agentId}:${operation}:${Date.now()}`, result, {
       memoryType: MemoryType.EPISODIC,
       agentId,
       expiresInSeconds: 604800,
@@ -284,4 +289,8 @@ export function getMemory(): SharedMemory {
     _memory = new SharedMemory();
   }
   return _memory;
+}
+
+export function resetMemoryForTests(): void {
+  _memory = null;
 }

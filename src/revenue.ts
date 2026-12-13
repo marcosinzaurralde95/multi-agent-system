@@ -34,6 +34,10 @@ function randInt(min: number, max: number): number {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
 export class RevenueEngine {
   public revenueEntries: RevenueEntry[] = [];
   public totalRevenue = 0;
@@ -66,6 +70,55 @@ export class RevenueEngine {
     { name: "VIP", price: 99.99, features: ["everything", "1on1", "custom"] },
   ];
 
+  /** Record a real (or explicitly simulated) revenue entry. This is the canonical ledger. */
+  record(entry: {
+    stream: string;
+    source: string;
+    amount: number;
+    currency?: string;
+    timestamp?: Date;
+    metadata?: Record<string, unknown>;
+    id?: string;
+  }): RevenueEntry {
+    const amount = Number(entry.amount);
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw new Error(`Invalid revenue amount: ${entry.amount}`);
+    }
+    const full: RevenueEntry = {
+      id: entry.id || makeId("rev"),
+      stream: entry.stream,
+      source: entry.source,
+      amount,
+      currency: entry.currency || "USD",
+      timestamp: entry.timestamp || new Date(),
+      metadata: entry.metadata || {},
+    };
+    this.revenueEntries.push(full);
+    this.totalRevenue += full.amount;
+    return full;
+  }
+
+  getRevenueForWindow(windowMs: number, now = Date.now()): number {
+    const cutoff = now - windowMs;
+    let total = 0;
+    for (const entry of this.revenueEntries) {
+      const ts = entry.timestamp.getTime();
+      if (ts >= cutoff && ts <= now) {
+        total += entry.amount;
+      }
+    }
+    return total;
+  }
+
+  getTotals(now = Date.now()): { daily: number; weekly: number; monthly: number; total: number } {
+    return {
+      daily: this.getRevenueForWindow(24 * 60 * 60 * 1000, now),
+      weekly: this.getRevenueForWindow(7 * 24 * 60 * 60 * 1000, now),
+      monthly: this.getRevenueForWindow(30 * 24 * 60 * 60 * 1000, now),
+      total: this.totalRevenue,
+    };
+  }
+
   generateAffiliateRevenue(
     clicks = 0,
     conversions = 0,
@@ -78,23 +131,20 @@ export class RevenueEngine {
     };
     const commission = actualConversions * cat.avg_order * cat.commission_rate;
 
-    const entry: RevenueEntry = {
-      id: `aff_${Math.floor(Date.now() / 1000)}`,
+    return this.record({
+      id: makeId("aff"),
       stream: RevenueStream.AFFILIATE,
       source: category,
       amount: commission,
-      currency: "USD",
-      timestamp: new Date(),
       metadata: {
         clicks,
         conversions: actualConversions,
         category,
         avg_order: cat.avg_order,
         commission_rate: cat.commission_rate,
+        simulated: true,
       },
-    };
-    this.recordRevenue(entry);
-    return entry;
+    });
   }
 
   generateProductRevenue(productName?: string, quantity = 1): RevenueEntry {
@@ -102,17 +152,13 @@ export class RevenueEngine {
       ? this.digitalProducts.find((p) => p.name === productName) || this.digitalProducts[0]
       : this.digitalProducts[randInt(0, this.digitalProducts.length - 1)];
 
-    const entry: RevenueEntry = {
-      id: `prod_${Math.floor(Date.now() / 1000)}`,
+    return this.record({
+      id: makeId("prod"),
       stream: RevenueStream.DIGITAL_PRODUCTS,
       source: product.name,
       amount: product.price * quantity,
-      currency: "USD",
-      timestamp: new Date(),
-      metadata: { product: product.name, quantity, price: product.price },
-    };
-    this.recordRevenue(entry);
-    return entry;
+      metadata: { product: product.name, quantity, price: product.price, simulated: true },
+    });
   }
 
   generateServiceRevenue(serviceName?: string): RevenueEntry {
@@ -120,17 +166,13 @@ export class RevenueEngine {
       ? this.services.find((s) => s.name === serviceName) || this.services[0]
       : this.services[randInt(0, this.services.length - 1)];
 
-    const entry: RevenueEntry = {
-      id: `serv_${Math.floor(Date.now() / 1000)}`,
+    return this.record({
+      id: makeId("serv"),
       stream: RevenueStream.SERVICES,
       source: service.name,
       amount: service.price,
-      currency: "USD",
-      timestamp: new Date(),
-      metadata: { service: service.name, delivery: service.delivery },
-    };
-    this.recordRevenue(entry);
-    return entry;
+      metadata: { service: service.name, delivery: service.delivery, simulated: true },
+    });
   }
 
   generateAdRevenue(impressions = 0, clicks = 0): RevenueEntry {
@@ -140,17 +182,13 @@ export class RevenueEngine {
     const cpc = 0.5 + Math.random() * 1.5;
     const revenue = (imp / 1000) * cpm + clk * cpc;
 
-    const entry: RevenueEntry = {
-      id: `ad_${Math.floor(Date.now() / 1000)}`,
+    return this.record({
+      id: makeId("ad"),
       stream: RevenueStream.ADS,
       source: "display_ads",
       amount: revenue,
-      currency: "USD",
-      timestamp: new Date(),
-      metadata: { impressions: imp, clicks: clk, cpm, cpc },
-    };
-    this.recordRevenue(entry);
-    return entry;
+      metadata: { impressions: imp, clicks: clk, cpm, cpc, simulated: true },
+    });
   }
 
   generateSubscriptionRevenue(subscribers = 0, tier = "Pro"): RevenueEntry {
@@ -158,22 +196,13 @@ export class RevenueEngine {
     const price = tierObj?.price ?? 29.99;
     const subs = subscribers > 0 ? subscribers : randInt(10, 100);
 
-    const entry: RevenueEntry = {
-      id: `sub_${Math.floor(Date.now() / 1000)}`,
+    return this.record({
+      id: makeId("sub"),
       stream: RevenueStream.SUBSCRIPTIONS,
       source: `${tier} subscription`,
       amount: subs * price,
-      currency: "USD",
-      timestamp: new Date(),
-      metadata: { tier, subscribers: subs, price },
-    };
-    this.recordRevenue(entry);
-    return entry;
-  }
-
-  private recordRevenue(entry: RevenueEntry): void {
-    this.revenueEntries.push(entry);
-    this.totalRevenue += entry.amount;
+      metadata: { tier, subscribers: subs, price, simulated: true },
+    });
   }
 
   getRevenueReport(period = "daily", days = 30): RevenueReport {
@@ -246,6 +275,11 @@ export class RevenueEngine {
     }
     return suggestions;
   }
+
+  reset(): void {
+    this.revenueEntries = [];
+    this.totalRevenue = 0;
+  }
 }
 
 let _revenueEngine: RevenueEngine | null = null;
@@ -255,4 +289,8 @@ export function getRevenueEngine(): RevenueEngine {
     _revenueEngine = new RevenueEngine();
   }
   return _revenueEngine;
+}
+
+export function resetRevenueEngineForTests(): void {
+  _revenueEngine = null;
 }

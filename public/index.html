@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MAMS Dashboard</title>
-  <meta name="description" content="MAMS - Matrix Agentic Money System: Multi-agent autonomous revenue generation orchestrator and monitoring dashboard." />
+  <meta name="description" content="MAMS - Matrix Agentic Money System: multi-agent orchestrator and monitoring dashboard (simulated revenue ledger)." />
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -17,6 +17,11 @@
       max-width: 1200px;
       margin: 0 auto;
       padding: 20px;
+    }
+    .subtitle {
+      margin-top: -6px;
+      color: #666;
+      font-size: 13px;
     }
     .metrics-grid {
       display: grid;
@@ -33,6 +38,7 @@
       border: 1px solid #ddd;
       padding: 10px;
       border-radius: 8px;
+      background: #fafafa;
     }
     .metric-card h4 {
       margin: 0 0 8px 0;
@@ -58,6 +64,7 @@
     .agent-row {
       padding: 6px 0;
       border-bottom: 1px solid #eee;
+      font-size: 14px;
     }
     .agent-id {
       display: inline-block;
@@ -71,16 +78,22 @@
     .alert-row {
       padding: 6px 0;
       border-bottom: 1px solid #eee;
+      font-size: 13px;
+    }
+    .muted {
+      color: #666;
+      font-size: 13px;
     }
   </style>
 </head>
 <body>
   <div class="container">
     <h1>MAMS Dashboard</h1>
+    <p class="subtitle">Monitoring view. Revenue values come from the system's recorded ledger (simulated unless real integrations are configured).</p>
     <div id="header-metrics" class="metrics-grid">
-      <div class="metric-card"><h4>Revenue Today</h4><p>$0.00</p></div>
-      <div class="metric-card"><h4>Revenue Weekly</h4><p>$0.00</p></div>
-      <div class="metric-card"><h4>Revenue Monthly</h4><p>$0.00</p></div>
+      <div class="metric-card"><h4>Revenue (24h)</h4><p>$0.00</p></div>
+      <div class="metric-card"><h4>Revenue (7d)</h4><p>$0.00</p></div>
+      <div class="metric-card"><h4>Revenue (30d)</h4><p>$0.00</p></div>
       <div class="metric-card"><h4>Tasks Completed</h4><p>0</p></div>
     </div>
 
@@ -106,6 +119,14 @@
       return "$" + num.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
+    function formatNumber(value) {
+      const num = Number(value);
+      if (!Number.isFinite(num)) return "0";
+      if (Math.abs(num) >= 1000) return num.toLocaleString("en-US", { maximumFractionDigits: 0 });
+      if (Number.isInteger(num)) return String(num);
+      return num.toFixed(1);
+    }
+
     function setupCanvas(canvas) {
       const rect = canvas.parentElement.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
@@ -121,15 +142,16 @@
 
     function drawBarChart(canvas, title, labels, values) {
       const { ctx, width, height } = setupCanvas(canvas);
-      const pad = { top: 44, right: 30, bottom: 40, left: 64 };
+      const pad = { top: 44, right: 30, bottom: 40, left: 72 };
       const plotW = width - pad.left - pad.right;
       const plotH = height - pad.top - pad.bottom;
 
       ctx.fillStyle = "#222";
       ctx.font = "16px sans-serif";
+      ctx.textAlign = "left";
       ctx.fillText(title, pad.left, 24);
 
-      const maxVal = Math.max(1, ...values);
+      const maxVal = Math.max(1, ...values.map((v) => Number(v) || 0));
 
       ctx.strokeStyle = "#e6e6e6";
       ctx.lineWidth = 1;
@@ -146,12 +168,12 @@
         ctx.fillText(formatCurrency(val), pad.left - 8, y + 4);
       }
 
-      const slotW = plotW / labels.length;
+      const slotW = plotW / Math.max(labels.length, 1);
       const barW = Math.min(80, slotW * 0.5);
 
       ctx.textAlign = "center";
       labels.forEach((label, idx) => {
-        const val = values[idx] || 0;
+        const val = Number(values[idx]) || 0;
         const barH = (val / maxVal) * plotH;
         const x = pad.left + slotW * idx + (slotW - barW) / 2;
         const y = pad.top + plotH - barH;
@@ -167,7 +189,7 @@
 
     function drawHealthChart(canvas, title, history) {
       const { ctx, width, height } = setupCanvas(canvas);
-      const pad = { top: 44, right: 30, bottom: 40, left: 64 };
+      const pad = { top: 44, right: 30, bottom: 40, left: 72 };
       const plotW = width - pad.left - pad.right;
       const plotH = height - pad.top - pad.bottom;
 
@@ -198,12 +220,12 @@
       ctx.textAlign = "right";
       for (let i = 0; i <= 4; i++) {
         const y = pad.top + (plotH * i) / 4;
-        const val = Math.round(maxVal * (1 - i / 4));
+        const val = maxVal * (1 - i / 4);
         ctx.beginPath();
         ctx.moveTo(pad.left, y);
         ctx.lineTo(width - pad.right, y);
         ctx.stroke();
-        ctx.fillText(String(val), pad.left - 8, y + 4);
+        ctx.fillText(formatNumber(val), pad.left - 8, y + 4);
       }
 
       function plotLine(series, color, drawMarkers) {
@@ -242,9 +264,9 @@
       ctx.font = "12px sans-serif";
       ctx.textAlign = "left";
       ctx.fillStyle = "#636efa";
-      ctx.fillText("— Uptime (s)", width - 210, 22);
+      ctx.fillText("— Uptime (s)", width - 220, 22);
       ctx.fillStyle = "#ef553b";
-      ctx.fillText("— Agents", width - 110, 22);
+      ctx.fillText("— Agents (count)", width - 120, 22);
     }
 
     function escapeHtml(str) {
@@ -262,59 +284,44 @@
       const revenue = state.revenue || {};
       const health = state.health || {};
       const agentStatus = state.agent_status || {};
-      const alerts = state.alerts || [];
-      const history = state.history || [];
+      const alerts = Array.isArray(state.alerts) ? state.alerts : [];
+      const history = Array.isArray(state.history) ? state.history : [];
 
-      const daily =
-        typeof revenue.daily === "number"
-          ? revenue.daily
-          : revenue.daily && typeof revenue.daily.current === "number"
-          ? revenue.daily.current
-          : 0;
-      const weekly =
-        typeof revenue.weekly === "number"
-          ? revenue.weekly
-          : revenue.weekly && typeof revenue.weekly.current === "number"
-          ? revenue.weekly.current
-          : 0;
-      const monthly =
-        typeof revenue.monthly === "number"
-          ? revenue.monthly
-          : revenue.monthly && typeof revenue.monthly.current === "number"
-          ? revenue.monthly.current
-          : 0;
+      const daily = typeof revenue.daily === "number" ? revenue.daily : Number(revenue.daily?.current || 0);
+      const weekly = typeof revenue.weekly === "number" ? revenue.weekly : Number(revenue.weekly?.current || 0);
+      const monthly = typeof revenue.monthly === "number" ? revenue.monthly : Number(revenue.monthly?.current || 0);
 
       let tasksCompleted = 0;
-      const agentsData = health.agents || {};
+      const agentsData = (health && health.agents) || {};
       for (const agent of Object.values(agentsData)) {
         const metrics = (agent && agent.metrics) || {};
         tasksCompleted += Number(metrics.tasks_completed || 0);
       }
 
       document.getElementById("header-metrics").innerHTML = `
-        <div class="metric-card"><h4>Revenue Today</h4><p>${formatCurrency(daily)}</p></div>
-        <div class="metric-card"><h4>Revenue Weekly</h4><p>${formatCurrency(weekly)}</p></div>
-        <div class="metric-card"><h4>Revenue Monthly</h4><p>${formatCurrency(monthly)}</p></div>
-        <div class="metric-card"><h4>Tasks Completed</h4><p>${tasksCompleted}</p></div>
+        <div class="metric-card"><h4>Revenue (24h)</h4><p>${formatCurrency(daily)}</p></div>
+        <div class="metric-card"><h4>Revenue (7d)</h4><p>${formatCurrency(weekly)}</p></div>
+        <div class="metric-card"><h4>Revenue (30d)</h4><p>${formatCurrency(monthly)}</p></div>
+        <div class="metric-card"><h4>Tasks Completed</h4><p>${formatNumber(tasksCompleted)}</p></div>
       `;
 
       drawBarChart(
         document.getElementById("revenue-chart"),
-        "Revenue Snapshot",
-        ["daily", "weekly", "monthly"],
+        "Recorded Revenue (ledger windows)",
+        ["24h", "7d", "30d"],
         [daily, weekly, monthly]
       );
 
       drawHealthChart(
         document.getElementById("health-chart"),
-        "System Health",
+        "System Health (uptime seconds / agent count)",
         history
       );
 
       const agentEntries = Object.entries(agentStatus);
       const agentTable = document.getElementById("agent-table");
       if (agentEntries.length === 0) {
-        agentTable.innerHTML = "<div>No agent status published yet.</div>";
+        agentTable.innerHTML = "<div class=\"muted\">No agent status published yet.</div>";
       } else {
         agentTable.innerHTML = agentEntries
           .map(
@@ -330,7 +337,7 @@
 
       const alertsFeed = document.getElementById("alerts-feed");
       if (alerts.length === 0) {
-        alertsFeed.innerHTML = "<div>No recent alerts.</div>";
+        alertsFeed.innerHTML = "<div class=\"muted\">No recent alerts.</div>";
       } else {
         alertsFeed.innerHTML = alerts
           .map(
