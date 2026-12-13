@@ -141,3 +141,33 @@ test("POST /api/tick rejects invalid secret when TICK_SECRET is set", async () =
     else process.env.TICK_SECRET = prev;
   }
 });
+
+test("mutating endpoints require MAMS_API_TOKEN when configured", async () => {
+  const prev = process.env.MAMS_API_TOKEN;
+  process.env.MAMS_API_TOKEN = "top-secret";
+  try {
+    const noAuth = await fetch(`${baseUrl}/api/tasks`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ task_type: "scan_trends", agent_id: "researcher" }),
+    });
+    assert.equal(noAuth.status, 401);
+
+    const badAuth = await fetch(`${baseUrl}/api/tasks`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer wrong" },
+      body: JSON.stringify({ task_type: "scan_trends", agent_id: "researcher" }),
+    });
+    assert.equal(badAuth.status, 401);
+
+    const ok = await fetch(`${baseUrl}/api/tasks`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer top-secret" },
+      body: JSON.stringify({ task_type: "scan_trends", agent_id: "researcher" }),
+    });
+    assert.equal(ok.status, 201);
+  } finally {
+    if (prev === undefined) delete process.env.MAMS_API_TOKEN;
+    else process.env.MAMS_API_TOKEN = prev;
+  }
+});

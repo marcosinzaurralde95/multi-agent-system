@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import { AgentCapability, BaseAgent } from "./baseAgent.js";
 import { getConfig } from "./config.js";
 import { getRevenueEngine } from "./revenue.js";
-import { getPersistence } from "./persistence.js";
+import { getPersistence, isPromise } from "./persistence.js";
+import type { PersistedDecision } from "./persistence.js";
 import { MessagePriority } from "./messageBus.js";
 
 function safeJsonParse<T>(value: string | null | undefined, fallback: T): T {
@@ -107,30 +108,39 @@ export class DirectorAgent extends BaseAgent {
 
   private loadFromPersistence(): void {
     try {
-      const rows = getPersistence().loadDecisions();
-      this.pendingDecisions = [];
-      this.completedDecisions = [];
-      for (const row of rows) {
-        const decision: Decision = {
-          id: row.id,
-          decision_type: row.decision_type,
-          description: row.description,
-          agents_involved: safeJsonParse<string[]>(row.agents_involved_json, []),
-          estimated_impact: row.estimated_impact,
-          estimated_cost: row.estimated_cost,
-          status: row.status,
-          created_at: new Date(row.created_at),
-          decided_at: row.decided_at ? new Date(row.decided_at) : undefined,
-          decided_by: row.decided_by ?? undefined,
-          reason: row.reason ?? undefined,
-          result: row.result_json ? safeJsonParse<Record<string, unknown>>(row.result_json, {}) : undefined,
-        };
-        if (decision.status === "pending" || decision.status === "awaiting_human_approval") {
-          this.pendingDecisions.push(decision);
-        } else {
-          this.completedDecisions.push(decision);
+      const result = getPersistence().loadDecisions();
+      const apply = (rows: PersistedDecision[]) => {
+        this.pendingDecisions = [];
+        this.completedDecisions = [];
+        for (const row of rows) {
+          const decision: Decision = {
+            id: row.id,
+            decision_type: row.decision_type,
+            description: row.description,
+            agents_involved: safeJsonParse<string[]>(row.agents_involved_json, []),
+            estimated_impact: row.estimated_impact,
+            estimated_cost: row.estimated_cost,
+            status: row.status,
+            created_at: new Date(row.created_at),
+            decided_at: row.decided_at ? new Date(row.decided_at) : undefined,
+            decided_by: row.decided_by ?? undefined,
+            reason: row.reason ?? undefined,
+            result: row.result_json ? safeJsonParse<Record<string, unknown>>(row.result_json, {}) : undefined,
+          };
+          if (decision.status === "pending" || decision.status === "awaiting_human_approval") {
+            this.pendingDecisions.push(decision);
+          } else {
+            this.completedDecisions.push(decision);
+          }
         }
+      };
+      if (isPromise(result)) {
+        void result.then(apply).catch((err) => {
+          console.warn("[Director] Could not load persisted decisions:", err);
+        });
+        return;
       }
+      apply(result);
     } catch (err) {
       console.warn("[Director] Could not load persisted decisions:", err);
     }
@@ -138,7 +148,7 @@ export class DirectorAgent extends BaseAgent {
 
   private persistDecision(decision: Decision): void {
     try {
-      getPersistence().saveDecision({
+      const r = getPersistence().saveDecision({
         id: decision.id,
         decision_type: decision.decision_type,
         description: decision.description,
@@ -152,6 +162,7 @@ export class DirectorAgent extends BaseAgent {
         reason: decision.reason ?? null,
         result_json: decision.result ? JSON.stringify(decision.result) : null,
       });
+      if (isPromise(r)) void r.catch((err) => console.warn("[Director] Could not persist decision:", err));
     } catch (err) {
       console.warn("[Director] Could not persist decision:", err);
     }

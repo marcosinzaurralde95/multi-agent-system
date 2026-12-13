@@ -53,7 +53,13 @@ Ver `.env.example`. Variables soportadas:
 | `AUTO_APPROVAL_LIMIT` | Límite de auto-aprobación del director | `100` |
 | `MAX_DAILY_SPEND` | Presupuesto diario máximo (simulado) | `500` |
 | `REVENUE_TARGET` | Objetivo mensual de revenue (simulado) | `10000` |
-| `MAMS_DB_PATH` | Ruta del archivo SQLite para persistencia | `data/mams.db` |
+| `MAMS_DB_PATH` | Ruta del archivo SQLite para persistencia local | `data/mams.db` |
+| `MAMS_DB_DRIVER` | Driver de persistencia (`sqlite` o `postgres`) | auto |
+| `MAMS_DATABASE_URL` | Connection string Postgres (o usar `DATABASE_URL`) | vacío |
+| `MAMS_API_TOKEN` | Token opcional para proteger endpoints mutantes (`Bearer` / `x-api-key`) | vacío |
+| `TICK_SECRET` | Secreto opcional para `/api/tick` (también acepta `MAMS_API_TOKEN`) | vacío |
+| `MAMS_RATE_LIMIT_WINDOW_MS` | Ventana de rate limit en memoria (mutaciones) | `60000` |
+| `MAMS_RATE_LIMIT_MAX` | Máximo de requests mutantes por ventana/IP/ruta | `120` |
 
 Si `OPENAI_API_KEY` y `OPENAI_BASE_URL` no están configurados, el sistema corre en modo **rules-only** (determinista, sin llamadas externas).
 
@@ -69,7 +75,7 @@ Si `OPENAI_API_KEY` y `OPENAI_BASE_URL` no están configurados, el sistema corre
 - `GET /api/approvals` — decisiones pendientes de aprobación humana.
 - `POST /api/approvals/:id/approve` — aprueba una decisión.
 - `POST /api/approvals/:id/reject` — rechaza una decisión.
-- `POST /api/tick` — ejecuta un ciclo on-demand (útil en serverless). Si `TICK_SECRET`/`CRON_SECRET` está configurado, requiere el secreto (`x-tick-secret`, `Authorization: Bearer ...` o `?secret=...`).
+- `POST /api/tick` — ejecuta un ciclo on-demand (útil en serverless). Si `TICK_SECRET`/`CRON_SECRET` o `MAMS_API_TOKEN` están configurados, requiere secreto/token (`x-tick-secret`, `x-api-key`, `Authorization: Bearer ...` o `?secret=` para tick).
 
 ## Deploy
 
@@ -104,12 +110,13 @@ Se incluye `vercel.json` + `api/index.ts` para desplegar la API/dashboard en Ver
 - Las rutas `/api/*` se atienden por la función serverless.
 - El orquestador corre en modo **on-demand** (sin `setInterval` en background), porque el entorno serverless es efímero.
 - Para procesar tareas/actualizar estado en este modo, llamá `POST /api/tick` (manualmente, desde un cron externo, o con Vercel Cron si tu plan lo permite).
+- Para persistencia en Vercel/stateless, configurá `MAMS_DATABASE_URL` (o `DATABASE_URL`) con Postgres (Neon/Supabase/Vercel Postgres). Si no, se usa SQLite local y puede perderse en cold starts.
 
 Limitaciones de este camino (por diseño actual):
-- El estado es **efímero** (puede perderse entre cold starts/instancias).
+- Sin DB externa configurada, el estado en filesystem serverless puede perderse entre cold starts/instancias.
 - No hay worker persistente en background; el procesamiento depende de invocaciones/ticks.
 
-Para producción en Vercel, el siguiente paso natural es desacoplar: API stateless + worker persistente + storage externo (Redis/Postgres).
+Para producción en Vercel: API stateless + Postgres + cron/tick (o worker dedicado).
 
 ## Estructura
 
@@ -139,9 +146,9 @@ Para producción en Vercel, el siguiente paso natural es desacoplar: API statele
 
 ## Notas de diseño / limitaciones conocidas
 
-- **Persistencia local:** tareas, decisiones, ledger de revenue, alertas y snapshots se guardan en SQLite (`MAMS_DB_PATH`). La memoria de trabajo en proceso sigue siendo efímera; en serverless (Vercel) el archivo local también puede perderse entre instancias/cold starts.
+- **Persistencia pluggable:** por defecto SQLite local (`MAMS_DB_PATH`). Para entornos stateless/serverless se puede usar Postgres configurando `MAMS_DATABASE_URL` (o `DATABASE_URL`) / `MAMS_DB_DRIVER=postgres`. La memoria de trabajo en proceso sigue siendo efímera.
 - **Simulación:** no hay integraciones reales con canales de pago/publicidad/CRM; los resultados de agentes son reglas deterministas (con enriquecimiento opcional por LLM).
-- **Seguridad:** la API no incluye autenticación/autorización. No la expongas públicamente sin agregar controles (auth, rate limiting, red privada, etc.). El endpoint `/api/tick` soporta un secreto compartido opcional (`TICK_SECRET`/`CRON_SECRET`).
+- **Seguridad:** los endpoints mutantes soportan auth por token (`MAMS_API_TOKEN`) y rate limit en memoria. Si vas a exponer la API, configurá `MAMS_API_TOKEN` (y `TICK_SECRET` para cron), además de controles de red/WAF según el entorno. RBAC multiusuario/almacenamiento de secretos queda fuera de scope.
 - **Aprobaciones:** las decisiones que superan el umbral humano quedan en estado `awaiting_human_approval` y se resuelven vía API.
 
 ## Desarrollo

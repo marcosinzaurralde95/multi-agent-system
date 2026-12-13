@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { getPersistence } from "./persistence.js";
+import { getPersistence, isPromise } from "./persistence.js";
+import type { PersistedTask } from "./persistence.js";
 
 function safeJsonParse<T>(value: string | null | undefined, fallback: T): T {
   if (value === null || value === undefined) return fallback;
@@ -104,32 +105,41 @@ export class MessageBus {
 
   private loadFromPersistence(): void {
     try {
-      const rows = getPersistence().loadTasks();
-      for (const row of rows) {
-        const status = row.status as Task["status"];
-        const task: Task = {
-          id: row.id,
-          type: row.type,
-          description: row.description,
-          assigned_to: row.assigned_to,
-          // Tasks that were in-progress during a crash should be re-queued.
-          status: status === "in_progress" ? "pending" : status,
-          priority: row.priority as MessagePriority,
-          input_data: safeJsonParse<Record<string, unknown>>(row.input_data_json, {}),
-          output_data: safeJsonParse<Record<string, unknown> | null>(row.output_data_json, null),
-          error: row.error,
-          created_at: toDate(row.created_at) || new Date(),
-          started_at: toDate(row.started_at),
-          completed_at: toDate(row.completed_at),
-          deadline: toDate(row.deadline),
-          retry_count: row.retry_count,
-          metadata: safeJsonParse<Record<string, unknown>>(row.metadata_json, {}),
-        };
-        this.pendingTasks.set(task.id, task);
-        const queue = this.taskQueues.get(task.assigned_to) || [];
-        queue.push(task);
-        this.taskQueues.set(task.assigned_to, queue);
+      const result = getPersistence().loadTasks();
+      const apply = (rows: PersistedTask[]) => {
+        for (const row of rows) {
+          const status = row.status as Task["status"];
+          const task: Task = {
+            id: row.id,
+            type: row.type,
+            description: row.description,
+            assigned_to: row.assigned_to,
+            // Tasks that were in-progress during a crash should be re-queued.
+            status: status === "in_progress" ? "pending" : status,
+            priority: row.priority as MessagePriority,
+            input_data: safeJsonParse<Record<string, unknown>>(row.input_data_json, {}),
+            output_data: safeJsonParse<Record<string, unknown> | null>(row.output_data_json, null),
+            error: row.error,
+            created_at: toDate(row.created_at) || new Date(),
+            started_at: toDate(row.started_at),
+            completed_at: toDate(row.completed_at),
+            deadline: toDate(row.deadline),
+            retry_count: row.retry_count,
+            metadata: safeJsonParse<Record<string, unknown>>(row.metadata_json, {}),
+          };
+          this.pendingTasks.set(task.id, task);
+          const queue = this.taskQueues.get(task.assigned_to) || [];
+          queue.push(task);
+          this.taskQueues.set(task.assigned_to, queue);
+        }
+      };
+      if (isPromise(result)) {
+        void result.then(apply).catch((err) => {
+          console.warn("[MessageBus] Could not load persisted tasks:", err);
+        });
+        return;
       }
+      apply(result);
     } catch (err) {
       console.warn("[MessageBus] Could not load persisted tasks:", err);
     }
@@ -165,7 +175,7 @@ export class MessageBus {
 
   private persistTask(task: Task): void {
     try {
-      getPersistence().saveTask({
+      const r = getPersistence().saveTask({
         id: task.id,
         type: task.type,
         description: task.description,
@@ -182,6 +192,7 @@ export class MessageBus {
         retry_count: task.retry_count,
         metadata_json: JSON.stringify(task.metadata || {}),
       });
+      if (isPromise(r)) void r.catch((err) => console.warn("[MessageBus] Could not persist task:", err));
     } catch (err) {
       console.warn("[MessageBus] Could not persist task:", err);
     }
@@ -506,7 +517,8 @@ export class MessageBus {
     }
 
     try {
-      getPersistence().deleteTasks(Array.from(toRemove));
+      const r = getPersistence().deleteTasks(Array.from(toRemove));
+      if (isPromise(r)) void r.catch((err) => console.warn("[MessageBus] Could not prune persisted tasks:", err));
     } catch (err) {
       console.warn("[MessageBus] Could not prune persisted tasks:", err);
     }

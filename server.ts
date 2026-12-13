@@ -2,7 +2,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { getConfig, validateRuntime } from "./src/config.js";
+import { getConfig, getEnvConfig, validateRuntime } from "./src/config.js";
 import { getMemory } from "./src/memory.js";
 import { getMessageBus } from "./src/messageBus.js";
 import { getOrchestrator, type SystemOrchestrator } from "./src/orchestrator.js";
@@ -39,6 +39,67 @@ function parsePositiveInt(value: unknown, fallback: number): number {
   return Math.floor(n);
 }
 
+type RateBucket = { count: number; resetAt: number };
+
+function createRateLimiter(options?: { windowMs?: number; max?: number }) {
+  const windowMs = options?.windowMs ?? getEnvConfig().MAMS_RATE_LIMIT_WINDOW_MS;
+  const max = options?.max ?? getEnvConfig().MAMS_RATE_LIMIT_MAX;
+  const buckets = new Map<string, RateBucket>();
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const now = Date.now();
+    // Lazy cleanup to avoid unbounded growth.
+    if (buckets.size > 5000) {
+      for (const [k, v] of buckets.entries()) {
+        if (v.resetAt <= now) buckets.delete(k);
+      }
+    }
+
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const key = `${ip}:${req.method}:${req.baseUrl || ""}${req.path}`;
+    const existing = buckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    existing.count += 1;
+    if (existing.count > max) {
+      const retryAfter = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfter));
+      res.status(429).json({ error: "Too many requests" });
+      return;
+    }
+    next();
+  };
+}
+
+function requireApiToken(req: Request, res: Response, next: NextFunction): void {
+  const token = process.env.MAMS_API_TOKEN;
+  if (!token) {
+    next();
+    return;
+  }
+  const header = req.header("authorization") || "";
+  const bearer = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
+  const apiKey = (req.header("x-api-key") || "").trim();
+  const provided = bearer || apiKey;
+  if (!provided || provided !== token) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
+  next();
+}
+
+function isSafeErrorMessage(message: string): boolean {
+  // Allow short, actionable validation messages; hide internal/unexpected details.
+  if (!message) return false;
+  if (message.length > 160) return false;
+  return /^(Unknown agent_id:|task_type is required|agent_id is required|Unknown strategy:|Unknown decision|Decision not found:|Not found)/i.test(
+    message
+  );
+}
+
 export function createApp(options?: {
   orchestrator?: SystemOrchestrator;
   startOrchestrator?: boolean;
@@ -58,6 +119,11 @@ export function createApp(options?: {
 
   const publicDir = resolvePublicDir();
   app.use(express.static(publicDir));
+
+  const rateLimitMutations = createRateLimiter();
+  const protectMutations = [rateLimitMutations, requireApiToken] as Array<
+    (req: Request, res: Response, next: NextFunction) => void
+  >;
 
   app.get("/api/dashboard", (_req: Request, res: Response) => {
     const memory = getMemory();
@@ -98,7 +164,7 @@ export function createApp(options?: {
     });
   });
 
-  app.post("/api/tasks", (req: Request, res: Response) => {
+  app.post("/api/tasks", ...protectMutations, (req: Request, res: Response) => {
     const { task_type, agent_id, description, input_data } = req.body || {};
     if (!task_type || typeof task_type !== "string") {
       res.status(400).json({ error: "task_type is required" });
@@ -128,12 +194,13 @@ export function createApp(options?: {
       res.status(201).json({ task_id: taskId, status: "queued" });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      res.status(400).json({ error: message });
+      res.status(400).json({ error: isSafeErrorMessage(message) ? message : "Invalid task request" });
     }
   });
 
   app.post(
     "/api/strategies/:name",
+    ...protectMutations,
     asyncHandler(async (req: Request, res: Response) => {
       const name = String(req.params.name || "").trim();
       if (!name) {
@@ -145,22 +212,33 @@ export function createApp(options?: {
         res.json({ status: "ok", ...result });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const status = message.toLowerCase().includes("unknown strategy") ? 404 : 500;
-        res.status(status).json({ error: message });
+        if (message.toLowerCase().includes("unknown strategy")) {
+          res.status(404).json({ error: message });
+          return;
+        }
+        console.error("[Server] Strategy execution failed:", err);
+        res.status(500).json({ error: "Strategy execution failed" });
       }
     })
   );
 
   app.all(
     "/api/tick",
+    rateLimitMutations,
     asyncHandler(async (req: Request, res: Response) => {
-      const secret = process.env.TICK_SECRET || process.env.CRON_SECRET;
-      if (secret) {
-        const provided =
-          req.header("x-tick-secret") ||
-          req.header("authorization")?.replace(/^Bearer\s+/i, "") ||
-          (typeof req.query.secret === "string" ? req.query.secret : "");
-        if (provided !== secret) {
+      const apiToken = process.env.MAMS_API_TOKEN;
+      const tickSecret = process.env.TICK_SECRET || process.env.CRON_SECRET;
+      if (apiToken || tickSecret) {
+        const header = req.header("authorization") || "";
+        const bearer = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
+        const apiKey = (req.header("x-api-key") || "").trim();
+        const tickHeader = (req.header("x-tick-secret") || "").trim();
+        const querySecret = typeof req.query.secret === "string" ? req.query.secret : "";
+        const provided = bearer || apiKey || tickHeader || querySecret;
+        const allowed =
+          (apiToken && provided === apiToken) ||
+          (tickSecret && provided === tickSecret);
+        if (!allowed) {
           res.status(401).json({ error: "Unauthorized" });
           return;
         }
@@ -191,25 +269,25 @@ export function createApp(options?: {
     res.json({ pending: orchestrator.getPendingApprovals() });
   });
 
-  app.post("/api/approvals/:id/approve", (req: Request, res: Response) => {
+  app.post("/api/approvals/:id/approve", ...protectMutations, (req: Request, res: Response) => {
     const id = String(req.params.id || "");
     const approver = typeof req.body?.approver === "string" ? req.body.approver : "human";
     const reason = typeof req.body?.reason === "string" ? req.body.reason : "";
     const result = orchestrator.resolveApproval(id, true, approver, reason);
     if (!result.ok) {
-      res.status(404).json(result);
+      res.status(404).json({ error: "Not found" });
       return;
     }
     res.json(result);
   });
 
-  app.post("/api/approvals/:id/reject", (req: Request, res: Response) => {
+  app.post("/api/approvals/:id/reject", ...protectMutations, (req: Request, res: Response) => {
     const id = String(req.params.id || "");
     const approver = typeof req.body?.approver === "string" ? req.body.approver : "human";
     const reason = typeof req.body?.reason === "string" ? req.body.reason : "";
     const result = orchestrator.resolveApproval(id, false, approver, reason);
     if (!result.ok) {
-      res.status(404).json(result);
+      res.status(404).json({ error: "Not found" });
       return;
     }
     res.json(result);
@@ -224,7 +302,7 @@ export function createApp(options?: {
   app.get("*", (_req: Request, res: Response) => {
     const indexPath = path.join(publicDir, "index.html");
     if (!fs.existsSync(indexPath)) {
-      res.status(500).json({ error: "Dashboard index.html not found" });
+      res.status(500).json({ error: "Dashboard unavailable" });
       return;
     }
     res.sendFile(indexPath);
@@ -233,9 +311,8 @@ export function createApp(options?: {
   // Central error handler
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    const message = err instanceof Error ? err.message : String(err);
     console.error("[Server] Unhandled error:", err);
-    res.status(500).json({ error: message });
+    res.status(500).json({ error: "Internal server error" });
   });
 
   return { app, orchestrator };

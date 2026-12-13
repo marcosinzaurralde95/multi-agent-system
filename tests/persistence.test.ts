@@ -95,11 +95,11 @@ test("director decisions survive restart and pending approvals remain resolvable
   assert.equal(resolved.status, "approved");
 });
 
-test("alerts and snapshots persist in SQLite", () => {
+test("alerts and snapshots persist in SQLite", async () => {
   const p = getPersistence();
-  p.saveAlert({ timestamp: new Date().toISOString(), severity: "warning", message: "hello" });
-  p.saveAlert({ timestamp: new Date().toISOString(), severity: "critical", message: "boom" });
-  p.saveSnapshot("agent_status", { researcher: { status: "idle" } });
+  await p.saveAlert({ timestamp: new Date().toISOString(), severity: "warning", message: "hello" });
+  await p.saveAlert({ timestamp: new Date().toISOString(), severity: "critical", message: "boom" });
+  await p.saveSnapshot("agent_status", { researcher: { status: "idle" } });
 
   // Simulate restart.
   resetAllSingletons();
@@ -107,11 +107,33 @@ test("alerts and snapshots persist in SQLite", () => {
   resetPersistenceForTests(dbPath);
 
   const p2 = getPersistence();
-  const alerts = p2.loadAlerts(10);
+  const alerts = await p2.loadAlerts(10);
   assert.equal(alerts.length, 2);
   assert.equal(alerts[0].message, "hello");
   assert.equal(alerts[1].severity, "critical");
 
-  const snapshot = p2.loadSnapshot<Record<string, { status: string }>>("agent_status");
+  const snapshot = await p2.loadSnapshot<Record<string, { status: string }>>("agent_status");
   assert.deepEqual(snapshot, { researcher: { status: "idle" } });
+});
+
+test("persistence factory selects postgres adapter when DATABASE_URL is configured", async () => {
+  const prevDriver = process.env.MAMS_DB_DRIVER;
+  const prevUrl = process.env.MAMS_DATABASE_URL;
+  const prevDb = process.env.DATABASE_URL;
+  const prevPath = process.env.MAMS_DB_PATH;
+  closePersistenceForTests();
+  process.env.MAMS_DB_DRIVER = "postgres";
+  process.env.MAMS_DATABASE_URL = "postgres://user:pass@localhost:5432/mams_test";
+  delete process.env.DATABASE_URL;
+  delete process.env.MAMS_DB_PATH;
+  try {
+    const p = getPersistence();
+    assert.equal((p as unknown as { kind: string }).kind, "postgres");
+  } finally {
+    if (prevDriver === undefined) delete process.env.MAMS_DB_DRIVER; else process.env.MAMS_DB_DRIVER = prevDriver;
+    if (prevUrl === undefined) delete process.env.MAMS_DATABASE_URL; else process.env.MAMS_DATABASE_URL = prevUrl;
+    if (prevDb === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = prevDb;
+    if (prevPath === undefined) delete process.env.MAMS_DB_PATH; else process.env.MAMS_DB_PATH = prevPath;
+    closePersistenceForTests();
+  }
 });

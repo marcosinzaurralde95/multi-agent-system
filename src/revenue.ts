@@ -1,4 +1,5 @@
-import { getPersistence } from "./persistence.js";
+import { getPersistence, isPromise } from "./persistence.js";
+import type { PersistedRevenueEntry } from "./persistence.js";
 
 export enum RevenueStream {
   AFFILIATE = "affiliate",
@@ -58,17 +59,26 @@ export class RevenueEngine {
 
   private loadFromPersistence(): void {
     try {
-      const rows = getPersistence().loadRevenueEntries();
-      this.revenueEntries = rows.map((row) => ({
-        id: row.id,
-        stream: row.stream,
-        source: row.source,
-        amount: row.amount,
-        currency: row.currency,
-        timestamp: new Date(row.timestamp),
-        metadata: safeJsonParse<Record<string, unknown>>(row.metadata_json, {}),
-      }));
-      this.totalRevenue = this.revenueEntries.reduce((sum, e) => sum + e.amount, 0);
+      const result = getPersistence().loadRevenueEntries();
+      const apply = (rows: PersistedRevenueEntry[]) => {
+        this.revenueEntries = rows.map((row) => ({
+          id: row.id,
+          stream: row.stream,
+          source: row.source,
+          amount: row.amount,
+          currency: row.currency,
+          timestamp: new Date(row.timestamp),
+          metadata: safeJsonParse<Record<string, unknown>>(row.metadata_json, {}),
+        }));
+        this.totalRevenue = this.revenueEntries.reduce((sum, e) => sum + e.amount, 0);
+      };
+      if (isPromise(result)) {
+        void result.then(apply).catch((err) => {
+          console.warn("[RevenueEngine] Could not load persisted entries:", err);
+        });
+        return;
+      }
+      apply(result);
     } catch (err) {
       console.warn("[RevenueEngine] Could not load persisted entries:", err);
     }
@@ -76,7 +86,7 @@ export class RevenueEngine {
 
   private persistEntry(entry: RevenueEntry): void {
     try {
-      getPersistence().saveRevenueEntry({
+      const r = getPersistence().saveRevenueEntry({
         id: entry.id,
         stream: entry.stream,
         source: entry.source,
@@ -85,6 +95,7 @@ export class RevenueEngine {
         timestamp: entry.timestamp.toISOString(),
         metadata_json: JSON.stringify(entry.metadata || {}),
       });
+      if (isPromise(r)) void r.catch((err) => console.warn("[RevenueEngine] Could not persist revenue entry:", err));
     } catch (err) {
       console.warn("[RevenueEngine] Could not persist revenue entry:", err);
     }

@@ -14,7 +14,7 @@ import { DirectorAgent } from "./director.js";
 import { getMemory, SharedMemory } from "./memory.js";
 import { getMessageBus, MessageBus } from "./messageBus.js";
 import { getRevenueEngine } from "./revenue.js";
-import { getPersistence } from "./persistence.js";
+import { getPersistence, isPromise } from "./persistence.js";
 
 export class SystemOrchestrator {
   public config: AppConfig;
@@ -60,15 +60,24 @@ export class SystemOrchestrator {
 
   private loadPersistedAlerts(): void {
     try {
-      const rows = getPersistence().loadAlerts(100);
-      const alerts = rows.map((r) => ({
-        timestamp: r.timestamp,
-        severity: r.severity,
-        message: r.message,
-      }));
-      if (alerts.length > 0) {
-        this.memory.storeShared("alerts", alerts, 0.9);
+      const result = getPersistence().loadAlerts(100);
+      const apply = (rows: Array<{ timestamp: string; severity: string; message: string }>) => {
+        const alerts = rows.map((r) => ({
+          timestamp: r.timestamp,
+          severity: r.severity,
+          message: r.message,
+        }));
+        if (alerts.length > 0) {
+          this.memory.storeShared("alerts", alerts, 0.9);
+        }
+      };
+      if (isPromise(result)) {
+        void result.then(apply).catch((err) => {
+          console.warn("[Orchestrator] Could not load persisted alerts:", err);
+        });
+        return;
       }
+      apply(result);
     } catch (err) {
       console.warn("[Orchestrator] Could not load persisted alerts:", err);
     }
@@ -77,12 +86,25 @@ export class SystemOrchestrator {
   private loadPersistedSnapshots(): void {
     try {
       const p = getPersistence();
-      const agentStatus = p.loadSnapshot<Record<string, Record<string, unknown>>>("agent_status");
-      const revenueGoals = p.loadSnapshot<Record<string, unknown>>("revenue_goals");
-      const dashboardData = p.loadSnapshot<Record<string, unknown>>("dashboard_data");
-      if (agentStatus) this.memory.storeShared("agent_status", agentStatus, 0.8);
-      if (revenueGoals) this.memory.storeShared("revenue_goals", revenueGoals, 0.9);
-      if (dashboardData) this.memory.storeShared("dashboard_data", dashboardData, 0.8);
+      const a = p.loadSnapshot<Record<string, Record<string, unknown>>>("agent_status");
+      const b = p.loadSnapshot<Record<string, unknown>>("revenue_goals");
+      const c = p.loadSnapshot<Record<string, unknown>>("dashboard_data");
+      const apply = (
+        agentStatus: Record<string, Record<string, unknown>> | null,
+        revenueGoals: Record<string, unknown> | null,
+        dashboardData: Record<string, unknown> | null
+      ) => {
+        if (agentStatus) this.memory.storeShared("agent_status", agentStatus, 0.8);
+        if (revenueGoals) this.memory.storeShared("revenue_goals", revenueGoals, 0.9);
+        if (dashboardData) this.memory.storeShared("dashboard_data", dashboardData, 0.8);
+      };
+      if (isPromise(a) || isPromise(b) || isPromise(c)) {
+        void Promise.all([Promise.resolve(a), Promise.resolve(b), Promise.resolve(c)])
+          .then(([ra, rb, rc]) => apply(ra, rb, rc))
+          .catch((err) => console.warn("[Orchestrator] Could not load persisted snapshots:", err));
+        return;
+      }
+      apply(a, b, c);
     } catch (err) {
       console.warn("[Orchestrator] Could not load persisted snapshots:", err);
     }
@@ -168,7 +190,8 @@ export class SystemOrchestrator {
     const removedExpired = this.memory.cleanupExpired();
     const prunedTasks = this.messageBus.pruneCompletedTasks(500);
     try {
-      getPersistence().pruneAlerts(500);
+      const r = getPersistence().pruneAlerts(500);
+      if (isPromise(r)) void r.catch((err) => console.warn("[Orchestrator] Could not prune persisted alerts:", err));
     } catch (err) {
       console.warn("[Orchestrator] Could not prune persisted alerts:", err);
     }
@@ -207,8 +230,10 @@ export class SystemOrchestrator {
     this.memory.storeShared("agent_status", agentsSnapshot, 0.8);
     try {
       const p = getPersistence();
-      p.saveSnapshot("system_health", health);
-      p.saveSnapshot("agent_status", agentsSnapshot);
+      const r1 = p.saveSnapshot("system_health", health);
+      const r2 = p.saveSnapshot("agent_status", agentsSnapshot);
+      if (isPromise(r1)) void r1.catch((err) => console.warn("[Orchestrator] Could not persist health snapshot:", err));
+      if (isPromise(r2)) void r2.catch((err) => console.warn("[Orchestrator] Could not persist agent snapshot:", err));
     } catch (err) {
       console.warn("[Orchestrator] Could not persist health snapshots:", err);
     }
@@ -237,8 +262,10 @@ export class SystemOrchestrator {
     this.memory.storeShared("revenue_goals", revenue, 0.9);
     try {
       const p = getPersistence();
-      p.saveSnapshot("dashboard_data", dashboardData);
-      p.saveSnapshot("revenue_goals", revenue);
+      const r1 = p.saveSnapshot("dashboard_data", dashboardData);
+      const r2 = p.saveSnapshot("revenue_goals", revenue);
+      if (isPromise(r1)) void r1.catch((err) => console.warn("[Orchestrator] Could not persist dashboard snapshot:", err));
+      if (isPromise(r2)) void r2.catch((err) => console.warn("[Orchestrator] Could not persist revenue snapshot:", err));
     } catch (err) {
       console.warn("[Orchestrator] Could not persist dashboard snapshots:", err);
     }
@@ -291,7 +318,8 @@ export class SystemOrchestrator {
     const trimmed = list.slice(-100);
     this.memory.storeShared("alerts", trimmed, 0.9);
     try {
-      getPersistence().saveAlert(alert);
+      const r = getPersistence().saveAlert(alert);
+      if (isPromise(r)) void r.catch((err) => console.warn("[Orchestrator] Could not persist alert:", err));
     } catch (err) {
       console.warn("[Orchestrator] Could not persist alert:", err);
     }

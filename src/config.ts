@@ -56,6 +56,11 @@ export interface EnvConfig {
   REVENUE_TARGET: number;
   PORT: number;
   MAMS_DB_PATH: string;
+  MAMS_DB_DRIVER?: string;
+  MAMS_DATABASE_URL?: string;
+  MAMS_API_TOKEN?: string;
+  MAMS_RATE_LIMIT_WINDOW_MS: number;
+  MAMS_RATE_LIMIT_MAX: number;
 }
 
 function asNumber(value: string | undefined, fallback: number): number {
@@ -170,6 +175,11 @@ export function getEnvConfig(): EnvConfig {
       REVENUE_TARGET: asNumber(process.env.REVENUE_TARGET, 10000),
       PORT: asNumber(process.env.PORT, 3000),
       MAMS_DB_PATH: process.env.MAMS_DB_PATH || "data/mams.db",
+      MAMS_DB_DRIVER: process.env.MAMS_DB_DRIVER || undefined,
+      MAMS_DATABASE_URL: process.env.MAMS_DATABASE_URL || process.env.DATABASE_URL || undefined,
+      MAMS_API_TOKEN: process.env.MAMS_API_TOKEN || undefined,
+      MAMS_RATE_LIMIT_WINDOW_MS: asNumber(process.env.MAMS_RATE_LIMIT_WINDOW_MS, 60_000),
+      MAMS_RATE_LIMIT_MAX: asNumber(process.env.MAMS_RATE_LIMIT_MAX, 120),
     };
   }
   return _envConfig;
