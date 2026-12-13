@@ -1,6 +1,11 @@
-import test from "node:test";
+import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { RevenueEngine } from "../src/revenue.js";
+import { resetPersistenceForTests } from "../src/persistence.js";
+
+beforeEach(() => {
+  resetPersistenceForTests(":memory:");
+});
 
 test("getTotals uses real time windows (no fabricated multipliers)", () => {
   const engine = new RevenueEngine();

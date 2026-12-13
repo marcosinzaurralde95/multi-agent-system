@@ -14,6 +14,7 @@ import { DirectorAgent } from "./director.js";
 import { getMemory, SharedMemory } from "./memory.js";
 import { getMessageBus, MessageBus } from "./messageBus.js";
 import { getRevenueEngine } from "./revenue.js";
+import { getPersistence } from "./persistence.js";
 
 export class SystemOrchestrator {
   public config: AppConfig;
@@ -29,6 +30,7 @@ export class SystemOrchestrator {
 
   private mainTimer: ReturnType<typeof setInterval> | null = null;
   public iteration = 0;
+  private tasksRehydrated = false;
 
   public onAlert?: (alert: Record<string, unknown>) => void;
   public onDashboardUpdate?: (data: Record<string, unknown>) => void;
@@ -50,8 +52,40 @@ export class SystemOrchestrator {
     this.initializeDirector();
     this.initializeSpecializedAgents();
     this.registerAllAgents();
+    this.loadPersistedAlerts();
+    this.loadPersistedSnapshots();
     this.initialized = true;
     console.info("System initialization complete");
+  }
+
+  private loadPersistedAlerts(): void {
+    try {
+      const rows = getPersistence().loadAlerts(100);
+      const alerts = rows.map((r) => ({
+        timestamp: r.timestamp,
+        severity: r.severity,
+        message: r.message,
+      }));
+      if (alerts.length > 0) {
+        this.memory.storeShared("alerts", alerts, 0.9);
+      }
+    } catch (err) {
+      console.warn("[Orchestrator] Could not load persisted alerts:", err);
+    }
+  }
+
+  private loadPersistedSnapshots(): void {
+    try {
+      const p = getPersistence();
+      const agentStatus = p.loadSnapshot<Record<string, Record<string, unknown>>>("agent_status");
+      const revenueGoals = p.loadSnapshot<Record<string, unknown>>("revenue_goals");
+      const dashboardData = p.loadSnapshot<Record<string, unknown>>("dashboard_data");
+      if (agentStatus) this.memory.storeShared("agent_status", agentStatus, 0.8);
+      if (revenueGoals) this.memory.storeShared("revenue_goals", revenueGoals, 0.9);
+      if (dashboardData) this.memory.storeShared("dashboard_data", dashboardData, 0.8);
+    } catch (err) {
+      console.warn("[Orchestrator] Could not load persisted snapshots:", err);
+    }
   }
 
   private initializeDirector(): void {
@@ -101,6 +135,8 @@ export class SystemOrchestrator {
       agent.start();
     }
 
+    this.rehydrateOnce();
+
     // Populate initial health + dashboard state immediately
     this.systemHealthCheck();
     this.updateDashboard();
@@ -131,6 +167,11 @@ export class SystemOrchestrator {
   private pruneState(): void {
     const removedExpired = this.memory.cleanupExpired();
     const prunedTasks = this.messageBus.pruneCompletedTasks(500);
+    try {
+      getPersistence().pruneAlerts(500);
+    } catch (err) {
+      console.warn("[Orchestrator] Could not prune persisted alerts:", err);
+    }
     if (removedExpired > 0 || prunedTasks > 0) {
       console.debug(
         `[Orchestrator] Pruned state: expired_memory=${removedExpired}, tasks=${prunedTasks}`
@@ -164,6 +205,13 @@ export class SystemOrchestrator {
     this.memory.storeShared("system_health", health);
     this.memory.storeShared(`system_health:${ts}`, health, 0.7);
     this.memory.storeShared("agent_status", agentsSnapshot, 0.8);
+    try {
+      const p = getPersistence();
+      p.saveSnapshot("system_health", health);
+      p.saveSnapshot("agent_status", agentsSnapshot);
+    } catch (err) {
+      console.warn("[Orchestrator] Could not persist health snapshots:", err);
+    }
 
     for (const [agentId, status] of Object.entries(agentsSnapshot)) {
       if (status.status === AgentStatus.ERROR) {
@@ -187,6 +235,13 @@ export class SystemOrchestrator {
 
     this.memory.storeShared("dashboard_data", dashboardData, 0.8);
     this.memory.storeShared("revenue_goals", revenue, 0.9);
+    try {
+      const p = getPersistence();
+      p.saveSnapshot("dashboard_data", dashboardData);
+      p.saveSnapshot("revenue_goals", revenue);
+    } catch (err) {
+      console.warn("[Orchestrator] Could not persist dashboard snapshots:", err);
+    }
     if (this.onDashboardUpdate) {
       this.onDashboardUpdate(dashboardData);
     }
@@ -233,7 +288,13 @@ export class SystemOrchestrator {
     this.memory.storeShared(`alert:${Math.floor(Date.now() / 1000)}`, alert, 0.9);
     const alerts = this.memory.retrieve<Array<Record<string, unknown>>>("alerts", []);
     const list = Array.isArray(alerts) ? [...alerts, alert] : [alert];
-    this.memory.storeShared("alerts", list.slice(-100), 0.9);
+    const trimmed = list.slice(-100);
+    this.memory.storeShared("alerts", trimmed, 0.9);
+    try {
+      getPersistence().saveAlert(alert);
+    } catch (err) {
+      console.warn("[Orchestrator] Could not persist alert:", err);
+    }
     if (this.onAlert) {
       this.onAlert(alert);
     }
@@ -249,12 +310,22 @@ export class SystemOrchestrator {
     );
   }
 
+  private rehydrateOnce(): void {
+    if (this.tasksRehydrated) return;
+    const recovered = this.messageBus.rehydratePendingTasks();
+    this.tasksRehydrated = true;
+    if (recovered > 0) {
+      console.info(`[Orchestrator] Re-dispatched ${recovered} pending task(s) from persistence`);
+    }
+  }
+
   /**
    * Run one orchestration pass (drain agent queues + refresh health/dashboard).
    * Useful for serverless environments where background intervals are not reliable.
    */
   async tickOnce(): Promise<void> {
     if (!this.initialized) this.initialize();
+    this.rehydrateOnce();
     for (const agent of Object.values(this.agents)) {
       await agent.drainOnce();
     }

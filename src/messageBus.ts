@@ -1,4 +1,20 @@
 import crypto from "node:crypto";
+import { getPersistence } from "./persistence.js";
+
+function safeJsonParse<T>(value: string | null | undefined, fallback: T): T {
+  if (value === null || value === undefined) return fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function toDate(value: string | null | undefined): Date | null {
+  if (!value) return null;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
 
 export enum MessagePriority {
   LOW = 0,
@@ -83,6 +99,92 @@ export class MessageBus {
 
   constructor() {
     console.info("[MessageBus] Initialized");
+    this.loadFromPersistence();
+  }
+
+  private loadFromPersistence(): void {
+    try {
+      const rows = getPersistence().loadTasks();
+      for (const row of rows) {
+        const status = row.status as Task["status"];
+        const task: Task = {
+          id: row.id,
+          type: row.type,
+          description: row.description,
+          assigned_to: row.assigned_to,
+          // Tasks that were in-progress during a crash should be re-queued.
+          status: status === "in_progress" ? "pending" : status,
+          priority: row.priority as MessagePriority,
+          input_data: safeJsonParse<Record<string, unknown>>(row.input_data_json, {}),
+          output_data: safeJsonParse<Record<string, unknown> | null>(row.output_data_json, null),
+          error: row.error,
+          created_at: toDate(row.created_at) || new Date(),
+          started_at: toDate(row.started_at),
+          completed_at: toDate(row.completed_at),
+          deadline: toDate(row.deadline),
+          retry_count: row.retry_count,
+          metadata: safeJsonParse<Record<string, unknown>>(row.metadata_json, {}),
+        };
+        this.pendingTasks.set(task.id, task);
+        const queue = this.taskQueues.get(task.assigned_to) || [];
+        queue.push(task);
+        this.taskQueues.set(task.assigned_to, queue);
+      }
+    } catch (err) {
+      console.warn("[MessageBus] Could not load persisted tasks:", err);
+    }
+  }
+
+  /** Re-dispatch pending tasks after a restart (mailboxes are in-memory). */
+  rehydratePendingTasks(): number {
+    let count = 0;
+    for (const task of this.pendingTasks.values()) {
+      if (task.status !== "pending") continue;
+      this.persistTask(task);
+      this.sendMessage(
+        "system",
+        task.assigned_to,
+        MessageType.TASK_ASSIGN,
+        `Recovered task: ${task.type}`,
+        {
+          id: task.id,
+          type: task.type,
+          description: task.description,
+          assigned_to: task.assigned_to,
+          status: task.status,
+          priority: task.priority,
+          input_data: task.input_data,
+          metadata: task.metadata,
+        },
+        task.priority
+      );
+      count++;
+    }
+    return count;
+  }
+
+  private persistTask(task: Task): void {
+    try {
+      getPersistence().saveTask({
+        id: task.id,
+        type: task.type,
+        description: task.description,
+        assigned_to: task.assigned_to,
+        status: task.status,
+        priority: task.priority,
+        input_data_json: JSON.stringify(task.input_data || {}),
+        output_data_json: task.output_data ? JSON.stringify(task.output_data) : null,
+        error: task.error,
+        created_at: task.created_at.toISOString(),
+        started_at: task.started_at ? task.started_at.toISOString() : null,
+        completed_at: task.completed_at ? task.completed_at.toISOString() : null,
+        deadline: task.deadline ? task.deadline.toISOString() : null,
+        retry_count: task.retry_count,
+        metadata_json: JSON.stringify(task.metadata || {}),
+      });
+    } catch (err) {
+      console.warn("[MessageBus] Could not persist task:", err);
+    }
   }
 
   registerAgent(agentId: string, agentType: string, capabilities: string[] = []): void {
@@ -279,6 +381,7 @@ export class MessageBus {
     const queue = this.taskQueues.get(assignedTo) || [];
     queue.push(task);
     this.taskQueues.set(assignedTo, queue);
+    this.persistTask(task);
 
     this.sendMessage(
       "system",
@@ -323,6 +426,7 @@ export class MessageBus {
 
     if (outputData) task.output_data = outputData;
     if (error) task.error = error;
+    this.persistTask(task);
 
     const creator = task.metadata?.creator;
     if (typeof creator === "string" && creator) {
@@ -358,6 +462,7 @@ export class MessageBus {
     task.retry_count += 1;
     task.error = null;
     task.completed_at = null;
+    this.persistTask(task);
 
     this.sendMessage(
       "system",
@@ -398,6 +503,12 @@ export class MessageBus {
     for (const [agentId, queue] of this.taskQueues.entries()) {
       const filtered = queue.filter((t) => !toRemove.has(t.id));
       this.taskQueues.set(agentId, filtered);
+    }
+
+    try {
+      getPersistence().deleteTasks(Array.from(toRemove));
+    } catch (err) {
+      console.warn("[MessageBus] Could not prune persisted tasks:", err);
     }
 
     return toRemove.size;

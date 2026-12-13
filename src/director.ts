@@ -2,7 +2,17 @@ import crypto from "node:crypto";
 import { AgentCapability, BaseAgent } from "./baseAgent.js";
 import { getConfig } from "./config.js";
 import { getRevenueEngine } from "./revenue.js";
+import { getPersistence } from "./persistence.js";
 import { MessagePriority } from "./messageBus.js";
+
+function safeJsonParse<T>(value: string | null | undefined, fallback: T): T {
+  if (value === null || value === undefined) return fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
 
 function stableScore(seed: string, low = 1, high = 10): number {
   const digest = crypto.createHash("sha256").update(seed, "utf8").digest("hex");
@@ -91,6 +101,60 @@ export class DirectorAgent extends BaseAgent {
     this.humanApprovalLimit = Number(
       config.human_approval_limit ?? cfg.system.require_human_approval_above ?? 1000
     );
+
+    this.loadFromPersistence();
+  }
+
+  private loadFromPersistence(): void {
+    try {
+      const rows = getPersistence().loadDecisions();
+      this.pendingDecisions = [];
+      this.completedDecisions = [];
+      for (const row of rows) {
+        const decision: Decision = {
+          id: row.id,
+          decision_type: row.decision_type,
+          description: row.description,
+          agents_involved: safeJsonParse<string[]>(row.agents_involved_json, []),
+          estimated_impact: row.estimated_impact,
+          estimated_cost: row.estimated_cost,
+          status: row.status,
+          created_at: new Date(row.created_at),
+          decided_at: row.decided_at ? new Date(row.decided_at) : undefined,
+          decided_by: row.decided_by ?? undefined,
+          reason: row.reason ?? undefined,
+          result: row.result_json ? safeJsonParse<Record<string, unknown>>(row.result_json, {}) : undefined,
+        };
+        if (decision.status === "pending" || decision.status === "awaiting_human_approval") {
+          this.pendingDecisions.push(decision);
+        } else {
+          this.completedDecisions.push(decision);
+        }
+      }
+    } catch (err) {
+      console.warn("[Director] Could not load persisted decisions:", err);
+    }
+  }
+
+  private persistDecision(decision: Decision): void {
+    try {
+      getPersistence().saveDecision({
+        id: decision.id,
+        decision_type: decision.decision_type,
+        description: decision.description,
+        agents_involved_json: JSON.stringify(decision.agents_involved || []),
+        estimated_impact: decision.estimated_impact,
+        estimated_cost: decision.estimated_cost,
+        status: decision.status,
+        created_at: decision.created_at.toISOString(),
+        decided_at: decision.decided_at ? decision.decided_at.toISOString() : null,
+        decided_by: decision.decided_by ?? null,
+        reason: decision.reason ?? null,
+        result_json: decision.result ? JSON.stringify(decision.result) : null,
+      });
+    } catch (err) {
+      console.warn("[Director] Could not persist decision:", err);
+    }
   }
 
   async executeTask(
@@ -232,6 +296,7 @@ export class DirectorAgent extends BaseAgent {
 
     this.pendingDecisions.push(decision);
     this.resolveDecision(decision);
+    this.persistDecision(decision);
 
     return {
       decision_id: decision.id,
@@ -372,6 +437,7 @@ export class DirectorAgent extends BaseAgent {
 
     if (decision.estimated_impact > this.humanApprovalLimit) {
       decision.status = "awaiting_human_approval";
+      this.persistDecision(decision);
       if (this.onApprovalRequired) {
         this.onApprovalRequired({
           id: decision.id,
@@ -401,6 +467,7 @@ export class DirectorAgent extends BaseAgent {
     decision.reason = reason;
     this.completedDecisions.push(decision);
     this.pendingDecisions = this.pendingDecisions.filter((d) => d.id !== decision.id);
+    this.persistDecision(decision);
   }
 
   private autoApprove(decision: Decision): void {
@@ -424,6 +491,7 @@ export class DirectorAgent extends BaseAgent {
     this.dailySpend += decision.estimated_cost;
     this.completedDecisions.push(decision);
     this.pendingDecisions = this.pendingDecisions.filter((d) => d.id !== decision.id);
+    this.persistDecision(decision);
   }
 
   resolveApproval(
@@ -454,6 +522,7 @@ export class DirectorAgent extends BaseAgent {
       this.dailySpend += decision.estimated_cost;
       this.completedDecisions.push(decision);
       this.pendingDecisions = this.pendingDecisions.filter((d) => d.id !== decision.id);
+      this.persistDecision(decision);
       return { ok: true, status: decision.status };
     }
 
@@ -463,6 +532,7 @@ export class DirectorAgent extends BaseAgent {
     decision.reason = reason || undefined;
     this.completedDecisions.push(decision);
     this.pendingDecisions = this.pendingDecisions.filter((d) => d.id !== decision.id);
+    this.persistDecision(decision);
     return { ok: true, status: decision.status };
   }
 

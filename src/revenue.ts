@@ -1,3 +1,5 @@
+import { getPersistence } from "./persistence.js";
+
 export enum RevenueStream {
   AFFILIATE = "affiliate",
   DIGITAL_PRODUCTS = "digital_products",
@@ -38,9 +40,55 @@ function makeId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function safeJsonParse<T>(value: string, fallback: T): T {
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 export class RevenueEngine {
   public revenueEntries: RevenueEntry[] = [];
   public totalRevenue = 0;
+
+  constructor() {
+    this.loadFromPersistence();
+  }
+
+  private loadFromPersistence(): void {
+    try {
+      const rows = getPersistence().loadRevenueEntries();
+      this.revenueEntries = rows.map((row) => ({
+        id: row.id,
+        stream: row.stream,
+        source: row.source,
+        amount: row.amount,
+        currency: row.currency,
+        timestamp: new Date(row.timestamp),
+        metadata: safeJsonParse<Record<string, unknown>>(row.metadata_json, {}),
+      }));
+      this.totalRevenue = this.revenueEntries.reduce((sum, e) => sum + e.amount, 0);
+    } catch (err) {
+      console.warn("[RevenueEngine] Could not load persisted entries:", err);
+    }
+  }
+
+  private persistEntry(entry: RevenueEntry): void {
+    try {
+      getPersistence().saveRevenueEntry({
+        id: entry.id,
+        stream: entry.stream,
+        source: entry.source,
+        amount: entry.amount,
+        currency: entry.currency,
+        timestamp: entry.timestamp.toISOString(),
+        metadata_json: JSON.stringify(entry.metadata || {}),
+      });
+    } catch (err) {
+      console.warn("[RevenueEngine] Could not persist revenue entry:", err);
+    }
+  }
 
   private affiliateCategories: Record<string, { commission_rate: number; avg_order: number }> = {
     technology: { commission_rate: 0.1, avg_order: 150 },
@@ -95,6 +143,7 @@ export class RevenueEngine {
     };
     this.revenueEntries.push(full);
     this.totalRevenue += full.amount;
+    this.persistEntry(full);
     return full;
   }
 

@@ -10,7 +10,8 @@ Scaffold de un sistema multi-agente en **Node.js + TypeScript** con un dashboard
 - **Director** (`src/director.ts`) para planificación, evaluación de oportunidades, aprobación humana/automática y seguimiento de objetivos.
 - **Agentes especializados** (`src/agents.ts`): researcher, creator, marketer, sales, analyst, quality, compliance, finance.
 - **Bus de mensajes en memoria** (`src/messageBus.ts`) con asignación de tareas y cola por agente.
-- **Memoria compartida en memoria** (`src/memory.ts`) (sin persistencia; los datos se pierden al reiniciar).
+- **Memoria compartida en memoria** (`src/memory.ts`) para coordinación rápida entre agentes.
+- **Persistencia SQLite** (`src/persistence.ts`) para sobrevivir reinicios (tareas, decisiones, revenue, alertas y snapshots).
 - **API HTTP + dashboard** (`server.ts`, `public/index.html`).
 
 ## Requisitos
@@ -52,6 +53,7 @@ Ver `.env.example`. Variables soportadas:
 | `AUTO_APPROVAL_LIMIT` | Límite de auto-aprobación del director | `100` |
 | `MAX_DAILY_SPEND` | Presupuesto diario máximo (simulado) | `500` |
 | `REVENUE_TARGET` | Objetivo mensual de revenue (simulado) | `10000` |
+| `MAMS_DB_PATH` | Ruta del archivo SQLite para persistencia | `data/mams.db` |
 
 Si `OPENAI_API_KEY` y `OPENAI_BASE_URL` no están configurados, el sistema corre en modo **rules-only** (determinista, sin llamadas externas).
 
@@ -125,6 +127,7 @@ Para producción en Vercel, el siguiente paso natural es desacoplar: API statele
 │   ├── memory.ts             # Memoria compartida en memoria
 │   ├── messageBus.ts         # Bus de mensajes/tareas
 │   ├── orchestrator.ts       # Orquestador del sistema
+│   ├── persistence.ts        # Persistencia SQLite
 │   └── revenue.ts            # Ledger de revenue (simulado)
 ├── tests/                    # Tests (node:test)
 ├── Dockerfile
@@ -136,7 +139,7 @@ Para producción en Vercel, el siguiente paso natural es desacoplar: API statele
 
 ## Notas de diseño / limitaciones conocidas
 
-- **Sin persistencia:** memoria, tareas y revenue se guardan en memoria del proceso.
+- **Persistencia local:** tareas, decisiones, ledger de revenue, alertas y snapshots se guardan en SQLite (`MAMS_DB_PATH`). La memoria de trabajo en proceso sigue siendo efímera; en serverless (Vercel) el archivo local también puede perderse entre instancias/cold starts.
 - **Simulación:** no hay integraciones reales con canales de pago/publicidad/CRM; los resultados de agentes son reglas deterministas (con enriquecimiento opcional por LLM).
 - **Seguridad:** la API no incluye autenticación/autorización. No la expongas públicamente sin agregar controles (auth, rate limiting, red privada, etc.). El endpoint `/api/tick` soporta un secreto compartido opcional (`TICK_SECRET`/`CRON_SECRET`).
 - **Aprobaciones:** las decisiones que superan el umbral humano quedan en estado `awaiting_human_approval` y se resuelven vía API.

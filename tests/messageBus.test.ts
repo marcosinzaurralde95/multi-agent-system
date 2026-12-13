@@ -1,6 +1,11 @@
-import test from "node:test";
+import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { MessageBus, MessageType } from "../src/messageBus.js";
+import { resetPersistenceForTests } from "../src/persistence.js";
+
+beforeEach(() => {
+  resetPersistenceForTests(":memory:");
+});
 
 test("unregisterAgent marks agent offline (does not delete)", () => {
   const bus = new MessageBus();

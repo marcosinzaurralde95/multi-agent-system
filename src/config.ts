@@ -55,6 +55,7 @@ export interface EnvConfig {
   MAX_DAILY_SPEND: number;
   REVENUE_TARGET: number;
   PORT: number;
+  MAMS_DB_PATH: string;
 }
 
 function asNumber(value: string | undefined, fallback: number): number {
@@ -168,6 +169,7 @@ export function getEnvConfig(): EnvConfig {
       MAX_DAILY_SPEND: asNumber(process.env.MAX_DAILY_SPEND, 500),
       REVENUE_TARGET: asNumber(process.env.REVENUE_TARGET, 10000),
       PORT: asNumber(process.env.PORT, 3000),
+      MAMS_DB_PATH: process.env.MAMS_DB_PATH || "data/mams.db",
     };
   }
   return _envConfig;

@@ -13,6 +13,7 @@ COPY src ./src
 COPY public ./public
 
 RUN npm run build
+RUN mkdir -p /app/data
 
 ENV NODE_ENV=production
 ENV PORT=3000
